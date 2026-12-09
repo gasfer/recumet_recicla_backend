@@ -14,6 +14,12 @@ const REPORT_PAGE_INPUT_ATTRIBUTES = [
     'comments', 'payment_voucher', 'sumas', 'discount',
 ];
 
+const detailProductWhere = (filters) => ({
+    ...(filters.categoryIds.length ? { id_category: { [Op.in]: filters.categoryIds } } : {}),
+    ...(filters.productIds.length ? { id: { [Op.in]: filters.productIds } } : {}),
+});
+const hasDetailProductFilter = (filters) => filters.categoryIds.length > 0 || filters.productIds.length > 0;
+
 const includesForReport = (filters, { includeDetailModal = false } = {}) => [
     { association: 'provider', attributes: ['full_names', 'id_type_provider', ...(includeDetailModal ? ['number_document'] : [])], ...(filters.providerTypeId || filters.providerCommercialUserId ? { where: { ...providerCommercialFilter(filters.providerCommercialUserId, filters.entityType), ...(filters.providerTypeId ? { id_type_provider: filters.providerTypeId } : {}) }, required: true } : {}), include: [{ association: 'type', attributes: ['name'] }] },
     { association: 'sucursal', attributes: ['name'] },
@@ -23,11 +29,8 @@ const includesForReport = (filters, { includeDetailModal = false } = {}) => [
         required: false,
         include: [{
             association: 'product', attributes: ['id', 'cod', 'name', ...(includeDetailModal ? ['description'] : [])],
-            where: {
-                ...(filters.categoryIds.length ? { id_category: { [require('sequelize').Op.in]: filters.categoryIds } } : {}),
-                ...(filters.productIds.length ? { id: { [require('sequelize').Op.in]: filters.productIds } } : {}),
-            },
-            required: filters.categoryIds.length > 0 || filters.productIds.length > 0,
+            where: detailProductWhere(filters),
+            required: hasDetailProductFilter(filters),
             include: [{ association: 'unit', attributes: ['id', 'siglas'] }],
         }],
     },
@@ -64,8 +67,9 @@ const queryPurchaseReportTotals = async (params) => {
         attributes: ['id', 'total'],
         include: [...options.include, {
             association: 'detailsInput', attributes: ['quantity', 'total', 'cost'],
-            where: { status: 'ACTIVE', removed_at: null }, required: false,
-            include: [{ association: 'product', attributes: ['id'], include: [{ association: 'unit', attributes: ['siglas'] }] }],
+            where: { status: 'ACTIVE', removed_at: null }, required: hasDetailProductFilter(filters),
+            include: [{ association: 'product', attributes: ['id'], where: detailProductWhere(filters),
+                required: hasDetailProductFilter(filters), include: [{ association: 'unit', attributes: ['siglas'] }] }],
         }],
     });
     const totals = inputs.reduce((result, input) => {

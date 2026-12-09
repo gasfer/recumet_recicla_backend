@@ -1,7 +1,7 @@
 const { response, request } = require('express');
-const { Provider, Sector, TypesProvider, DetailsInput, ViewProviderTotals } = require('../database/config');
+const { Provider, Sector, TypesProvider, DetailsInput, ViewProviderTotals, sequelize } = require('../database/config');
 const paginate = require('../helpers/paginate');
-const { Op } = require('sequelize');
+const { Op, QueryTypes } = require('sequelize');
 const providerService = require('../services/provider.service');
 const providerFrequencyService = require('../services/provider-frequency.service');
 const { PROVIDER_TYPE_CODES } = require('../constants/provider-commercial.constants');
@@ -49,7 +49,18 @@ const getProviderPaginate = async (req = request, res = response) => {
             { number_document: { [Op.iLike]: `%${query}%`}},
             { name_contact: { [Op.iLike]: `%${query}%`}},
         ];
-        let providers = await paginate(ViewProviderTotals, page, limit, type, query, optionsDb); 
+        let providers = await paginate(ViewProviderTotals, page, limit, type, query, optionsDb);
+        const ids = providers.data.map(provider => Number(provider.id)).filter(Number.isInteger);
+        if (ids.length) {
+            const locks = await sequelize.query(
+                'SELECT provider_id, user_name FROM provider_edit_locks WHERE provider_id IN (:ids) AND expires_at > NOW()',
+                { replacements: { ids }, type: QueryTypes.SELECT },
+            );
+            const byProvider = new Map(locks.map(lock => [Number(lock.provider_id), lock.user_name]));
+            providers.data.forEach(provider => {
+                provider.setDataValue('editing_user', byProvider.get(Number(provider.id)) || null);
+            });
+        }
         return res.status(200).json({
             ok: true,
             providers
@@ -118,7 +129,18 @@ const newProvider = async (req = request, res = response ) => {
 const updateProvider = async (req = request, res = response) => {
     try {
         const { id } = req.params;
+        const lockRows = await sequelize.query(
+            'SELECT user_id, user_name FROM provider_edit_locks WHERE provider_id = :providerId AND expires_at > NOW()',
+            { replacements: { providerId: Number(id) }, type: QueryTypes.SELECT },
+        );
+        const activeLock = lockRows[0];
+        if (activeLock && Number(activeLock.user_id) !== Number(req.userAuth?.id)) {
+            return res.status(409).json({ ok: false, errors: [{ msg: `Proveedor en edición por ${activeLock.user_name}.` }] });
+        }
         const provider = await providerService.updateProfile(id, req.body, req.userAuth);
+        if (activeLock) await sequelize.query('DELETE FROM provider_edit_locks WHERE provider_id = :providerId AND user_id = :userId', {
+            replacements: { providerId: Number(id), userId: Number(req.userAuth?.id) },
+        });
         return res.status(200).json({
             ok: true,
             msg: 'Proveedor modificado exitosamente',
@@ -277,6 +299,52 @@ const preRegisterProvider = async (req = request, res = response) => {
     }
 };
 
+const acquireProviderEditLock = async (req = request, res = response) => {
+    try {
+        const providerId = Number(req.params.id);
+        const userId = Number(req.userAuth?.id);
+        const userName = String(req.userAuth?.full_names || req.userAuth?.username || req.userAuth?.email || `Usuario ${userId}`).slice(0, 180);
+        if (!Number.isInteger(providerId) || providerId <= 0 || !Number.isInteger(userId) || userId <= 0) {
+            return res.status(400).json({ ok: false, errors: [{ msg: 'No se pudo identificar el proveedor o el usuario.' }] });
+        }
+        const provider = await Provider.findByPk(providerId, { attributes: ['id', 'estado_registro'] });
+        if (!provider) return res.status(404).json({ ok: false, errors: [{ msg: 'No se encontró el proveedor.' }] });
+        if (provider.estado_registro !== 'PENDIENTE') {
+            return res.status(409).json({ ok: false, errors: [{ msg: 'Este proveedor ya no está pendiente de validación.' }] });
+        }
+        const rows = await sequelize.query(`
+            INSERT INTO provider_edit_locks (provider_id, user_id, user_name, expires_at, created_at, updated_at)
+            VALUES (:providerId, :userId, :userName, NOW() + INTERVAL '30 minutes', NOW(), NOW())
+            ON CONFLICT (provider_id) DO UPDATE SET
+                user_id = EXCLUDED.user_id, user_name = EXCLUDED.user_name,
+                expires_at = EXCLUDED.expires_at, updated_at = NOW()
+            WHERE provider_edit_locks.expires_at <= NOW() OR provider_edit_locks.user_id = EXCLUDED.user_id
+            RETURNING provider_id, user_id, user_name, expires_at
+        `, { replacements: { providerId, userId, userName }, type: QueryTypes.SELECT });
+        if (!rows.length) {
+            const current = await sequelize.query('SELECT user_name, expires_at FROM provider_edit_locks WHERE provider_id = :providerId', {
+                replacements: { providerId }, type: QueryTypes.SELECT,
+            });
+            return res.status(409).json({ ok: false, lock: current[0], errors: [{ msg: `En edición por ${current[0]?.user_name || 'otro usuario'}.` }] });
+        }
+        return res.json({ ok: true, lock: rows[0] });
+    } catch (error) {
+        console.error('No se pudo reservar la edición del proveedor:', error.message);
+        return res.status(500).json({ ok: false, errors: [{ msg: 'No se pudo reservar la edición del proveedor.' }] });
+    }
+};
+
+const releaseProviderEditLock = async (req = request, res = response) => {
+    try {
+        await sequelize.query('DELETE FROM provider_edit_locks WHERE provider_id = :providerId AND user_id = :userId', {
+            replacements: { providerId: Number(req.params.id), userId: Number(req.userAuth?.id) },
+        });
+        return res.json({ ok: true });
+    } catch (error) {
+        return res.status(500).json({ ok: false, errors: [{ msg: 'No se pudo liberar la edición del proveedor.' }] });
+    }
+};
+
 const checkDuplicateProvider = async (req = request, res = response) => {
     try {
         const matches = await providerService.findIdentityDuplicates({
@@ -378,6 +446,8 @@ module.exports = {
     getProviderPaginate,
     newProvider,
     updateProvider,
+    acquireProviderEditLock,
+    releaseProviderEditLock,
     activeInactiveProvider,
     getAllSectorProvider,
     newSectorProvider,

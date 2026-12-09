@@ -1,6 +1,6 @@
 const { response, request } = require('express');
 const { postOperationalMovement } = require('../services/caja-ledger.service');
-const { AccountsPayable , AbonosAccountsPayable ,sequelize, History, AbonosAccountsPayableMultiple, ViewAbonosAccountPayableAll, Input} = require('../database/config');
+const { AccountsPayable , AbonosAccountsPayable ,sequelize, History, AbonosAccountsPayableMultiple, ViewAbonosAccountPayableAll, Input, CjLedger, DetailsCajaSmall} = require('../database/config');
 const paginate = require('../helpers/paginate');
 const { whereDateForType } = require('../helpers/where_range');
 const { Op } = require('sequelize');
@@ -11,6 +11,22 @@ const notificationService = require('../services/notification.service');
 const path = require('path');
 const fs = require('fs');
 const purchaseAudit = require('../services/purchase-audit.service');
+const { reverseOperationalMovements } = require('../services/caja-ledger.service');
+
+const payablePaymentCashReferences = async (payment, account, transaction) => {
+    const references = [{ sourceType: 'SUPPLIER_PAYMENT', sourceId: payment.id }];
+    const hasDedicatedPosting = await CjLedger.findOne({
+        where: { source_type: 'SUPPLIER_PAYMENT', source_id: String(payment.id) },
+        attributes: ['id'], transaction,
+    });
+    if (!hasDedicatedPosting) {
+        const firstPayment = await AbonosAccountsPayable.findOne({
+            where: { id_account_payable: account.id }, attributes: ['id'], order: [['id', 'ASC']], transaction,
+        });
+        if (Number(firstPayment?.id) === Number(payment.id)) references.push({ sourceType: 'INPUT', sourceId: account.id_input });
+    }
+    return references;
+};
 
 
 const getAccountsPayablePaginate = async (req = request, res = response) => {
@@ -218,6 +234,17 @@ const deleteAbonoAccountPayable = async (req = request, res = response) => {
         accountsPayable.monto_restante = Number(accountsPayable.total) - newMontoAbonado;
         await accountsPayable.save({transaction: t});
         const input = await Input.findByPk(accountsPayable.id_input, { transaction: t });
+        const cashReferences = await payablePaymentCashReferences(abonoAccountsPayable, accountsPayable, t);
+        const legacyCajaDetails = cashReferences.some((reference) => reference.sourceType === 'INPUT') && input
+            ? await DetailsCajaSmall.findAll({ where: { description: { [Op.in]: [`COMPRA #${input.cod}`, `POR COMPRA #${input.cod}`] }, status: true }, transaction: t, lock: t.LOCK.UPDATE })
+            : [];
+        await reverseOperationalMovements({
+            references: cashReferences,
+            legacyMovementIds: legacyCajaDetails.map((movement) => movement.id),
+            userId: req.userAuth.id,
+            reason,
+            transaction: t,
+        });
         await purchaseAudit.createEvent({ transaction: t, correlationId: purchaseAudit.createCorrelationId(),
             idempotencyKey,
             input, actorUserId: req.userAuth.id, entityType: purchaseAudit.ENTITY_TYPES.PAYMENT,
@@ -281,9 +308,10 @@ const deleteAbonoAccountPayable = async (req = request, res = response) => {
     } catch (error) {
         await t.rollback();
         console.log('ERROR DELETE ABONO: ' + error);
-        return res.status(500).json({
+        const status = error.statusCode || 500;
+        return res.status(status).json({
           ok: false,
-          errors: [{ msg: `Ocurrió un imprevisto interno | hable con soporte`}],
+          errors: [{ msg: (status < 500 ? error.message : `Ocurrió un imprevisto interno | hable con soporte`)}],
         });
     }
 }
@@ -322,6 +350,17 @@ const deleteAbonoMultipleAccountPayable = async (req = request, res = response) 
             accountsPayable.monto_restante = Number(accountsPayable.total) - newMontoAbonado;
             await accountsPayable.save({transaction: t});
             const input = await Input.findByPk(accountsPayable.id_input, { transaction: t });
+            const cashReferences = await payablePaymentCashReferences(abono_old, accountsPayable, t);
+            const legacyCajaDetails = cashReferences.some((reference) => reference.sourceType === 'INPUT') && input
+                ? await DetailsCajaSmall.findAll({ where: { description: { [Op.in]: [`COMPRA #${input.cod}`, `POR COMPRA #${input.cod}`] }, status: true }, transaction: t, lock: t.LOCK.UPDATE })
+                : [];
+            await reverseOperationalMovements({
+                references: cashReferences,
+                legacyMovementIds: legacyCajaDetails.map((movement) => movement.id),
+                userId: req.userAuth.id,
+                reason,
+                transaction: t,
+            });
             await purchaseAudit.createEvent({ transaction: t, correlationId,
                 idempotencyKey: idempotencyBase ? `${idempotencyBase}:payment:${abono_old.id}` : null,
                 input, actorUserId: req.userAuth.id,
@@ -365,9 +404,10 @@ const deleteAbonoMultipleAccountPayable = async (req = request, res = response) 
     } catch (error) {
         await t.rollback();
         console.log('ERROR DELETE ABONO: ' + error);
-        return res.status(500).json({
+        const status = error.statusCode || 500;
+        return res.status(status).json({
           ok: false,
-          errors: [{ msg: `Ocurrió un imprevisto interno | hable con soporte`}],
+          errors: [{ msg: (status < 500 ? error.message : `Ocurrió un imprevisto interno | hable con soporte`)}],
         });
     }
 }
@@ -566,7 +606,7 @@ const payAbonoAccount = async (account,body,userAuthId,from_pay_multiple,t,corre
             id_bank_origin, account_origin, number_transaction
         },{ transaction: t });
         await postOperationalMovement({ branchId: account.id_sucursal, userId: userAuthId, userRole, cashboxType: body.cashbox_type, direction: 'OUT', amount: monto_abono,
-            paymentType: type_payment, bankId: id_bank_origin || id_bank, description: `PAGO ${account.description}`,
+            paymentType: type_payment, bankId: type_payment === 'QR' ? id_bank_origin : (id_bank_origin || id_bank), cashboxAccountId: body.id_cashbox_account, description: `PAGO ${account.description}`,
             sourceType: 'SUPPLIER_PAYMENT', sourceId: abonosAccountsPayable.id, transaction: t });
         const input = await Input.findByPk(account.id_input, { transaction: t });
         await purchaseAudit.createEvent({ transaction: t, correlationId, idempotencyKey,
@@ -589,7 +629,7 @@ const payAbonoAccount = async (account,body,userAuthId,from_pay_multiple,t,corre
 
         return {ok: true, abonosAccountsPayable};
     } catch (error) {
-        return  {ok: false, msg: `Error inesperado en el abono`};
+        return { ok: false, msg: error.statusCode < 500 ? error.message : `Error inesperado en el abono`, statusCode: error.statusCode || 500 };
     }
 }
 

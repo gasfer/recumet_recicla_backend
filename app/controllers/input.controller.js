@@ -1,6 +1,6 @@
 const { providerCommercialFilter } = require('../services/provider-commercial-filter');
 const { response, request } = require('express');
-const { Input, Provider, sequelize, History ,Stock,DetailsInput,AccountsPayable,AbonosAccountsPayable, Sequelize,Product,} = require('../database/config');
+const { Input, Provider, sequelize, History ,Stock,DetailsInput,DetailsCajaSmall,AccountsPayable,AbonosAccountsPayable, Sequelize,Product,} = require('../database/config');
 const paginate = require('../helpers/paginate');
 const { Op } = require('sequelize');
 const get_num_request = require('../helpers/generate-cod');
@@ -20,7 +20,7 @@ const { resolveAuthorizer } = require('../services/purchase-authorization.servic
 const { classifyPurchaseEdit } = require('../services/purchase-pricing-authorization-policy.service');
 const { validatePurchaseLocation } = require('../services/purchase-location.service');
 const providerAvailability = require('../services/provider-sucursal-availability.service');
-const { postOperationalMovement } = require('../services/caja-ledger.service');
+const { postOperationalMovement, reverseOperationalMovements } = require('../services/caja-ledger.service');
 
 const valuedKardex = new ValuedKardexService();
 const parseIds = (value) => String(value ?? '')
@@ -390,7 +390,7 @@ const newInput = async (req = request, res = response) => {
                 afterData: purchaseAudit.pick(initialPayment, purchaseAudit.AUDITABLE_PAYMENT_FIELDS) });
         }
         const amountPaidNow = Number(input_data.pay_to_credit ? input_data.on_account : input_data.total) || 0;
-        await postOperationalMovement({ branchId: id_sucursal, userId: req.userAuth.id, userRole: req.userAuth.role, cashboxType: input_data.cashbox_type, direction: 'OUT', amount: amountPaidNow,
+        await postOperationalMovement({ branchId: id_sucursal, userId: req.userAuth.id, userRole: req.userAuth.role, cashboxType: input_data.cashbox_type, cashboxAccountId: input_data.id_cashbox_account, direction: 'OUT', amount: amountPaidNow,
             paymentType: input_data.type_payment, bankId: input_data.id_bank, description: `COMPRA #${cod}`,
             sourceType: 'INPUT', sourceId: input.id, transaction: t });
          /* Ingreso historico */
@@ -556,6 +556,18 @@ const updateInput = async (req = request, res = response) => {
         ];
         const beforeIntegrity = await Promise.all(integrityLocations.map((location) => getStockKardexIntegrity({ ...location, transaction: t })));
         const correlationId = purchaseAudit.createCorrelationId();
+        const oldCajaDetails = await DetailsCajaSmall.findAll({
+            where: { description: { [Op.in]: [`COMPRA #${input_old.cod}`, `POR COMPRA #${input_old.cod}`] }, status: true },
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        await reverseOperationalMovements({
+            references: [{ sourceType: 'INPUT', sourceId: input_old.id }],
+            legacyMovementIds: oldCajaDetails.map((movement) => movement.id),
+            userId: req.userAuth.id,
+            reason: reason || `Edición de compra #${input_old.cod}`,
+            transaction: t,
+        });
         await valuedKardex.reversePurchaseMovements({
             purchaseId: input_old.id,
             reversalSourceId: `INPUT_UPDATE:${input_old.id}:${correlationId}`,
@@ -756,6 +768,23 @@ const updateInput = async (req = request, res = response) => {
                 eventType: !accountBefore ? purchaseAudit.EVENT_TYPES.ACCOUNT_CREATED : auditedAccount.status === false ? purchaseAudit.EVENT_TYPES.ACCOUNT_VOIDED : purchaseAudit.EVENT_TYPES.ACCOUNT_UPDATED,
                 reason, beforeData: accountBefore, afterData: accountAfter, changedFields: accountChanges });
         }
+        const amountPaidNow = Number(input_data.pay_to_credit ? input_data.on_account : input_data.total) || 0;
+        await postOperationalMovement({
+            branchId: id_sucursal,
+            userId: req.userAuth.id,
+            userRole: req.userAuth.role,
+            cashboxType: input_data.cashbox_type,
+            cashboxAccountId: input_data.id_cashbox_account,
+            direction: 'OUT',
+            amount: amountPaidNow,
+            paymentType: input_data.type_payment,
+            bankId: input_data.id_bank,
+            description: `COMPRA #${input_old.cod} (EDICIÓN)`,
+            sourceType: 'INPUT',
+            sourceId: input_old.id,
+            transaction: t,
+            idempotencyKey: `INPUT-UPDATE-${input_old.id}-${correlationId}`,
+        });
          /* Ingreso historico */
         await History.create({
             id_user: req.userAuth.id,
@@ -779,10 +808,11 @@ const updateInput = async (req = request, res = response) => {
             try { await t.rollback(); } catch (rollbackError) { console.error('ERROR AL REVERTIR ACTUALIZACIÓN DE COMPRA:', rollbackError); }
         }
         console.error('ERROR UPDATE COMPRA:', error);
-        return res.status(error.status || 500).json({
+        const status = error.statusCode || error.status || 500;
+        return res.status(status).json({
           ok: false,
           ...(error.code ? { code: error.code } : {}),
-          errors: [{ msg: error.status ? error.message : `Ocurrió un imprevisto interno | hable con soporte`}],
+          errors: [{ msg: status < 500 ? error.message : `Ocurrió un imprevisto interno | hable con soporte`}],
         });
     }
 }
@@ -838,6 +868,30 @@ const anularInput = async (req = request, res = response) => {
             await t.rollback();
             return res.status(404).json({ ok: false, errors: [{ msg: 'La compra activa no existe.' }] });
         }
+        const paymentAbonos = input_anular.accounts_payable?.abonosAccountsPayable || [];
+        const legacyCajaDetails = await DetailsCajaSmall.findAll({
+            where: {
+                description: { [Op.in]: [
+                    `COMPRA #${input_anular.cod}`,
+                    `POR COMPRA #${input_anular.cod}`,
+                    ...(input_anular.accounts_payable?.cod ? paymentAbonos.map((payment) => `PAGO ${input_anular.accounts_payable.description}`) : []),
+                    ...(input_anular.accounts_payable?.cod ? paymentAbonos.map((payment) => `POR ABONO CREDITO #${input_anular.accounts_payable.cod} ABONO #${payment.id}`) : []),
+                ] },
+                status: true,
+            },
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        await reverseOperationalMovements({
+            references: [
+                { sourceType: 'INPUT', sourceId: input_anular.id },
+                ...paymentAbonos.map((payment) => ({ sourceType: 'SUPPLIER_PAYMENT', sourceId: payment.id })),
+            ],
+            legacyMovementIds: legacyCajaDetails.map((movement) => movement.id),
+            userId: req.userAuth.id,
+            reason,
+            transaction: t,
+        });
         const integrityLocations = input_anular.detailsInput.map(({ id_product }) => ({ productId: id_product, sucursalId: input_anular.id_sucursal, storageId: input_anular.id_storage }));
         const beforeIntegrity = await Promise.all(integrityLocations.map((location) => getStockKardexIntegrity({ ...location, transaction: t })));
         const correlationId = purchaseAudit.createCorrelationId();
@@ -907,9 +961,10 @@ const anularInput = async (req = request, res = response) => {
     } catch (error) {
         await t.rollback();
         console.log('ERROR ANULAR COMPRA: ' + error);
-        return res.status(500).json({
+        const status = error.statusCode || 500;
+        return res.status(status).json({
           ok: false,
-          errors: [{ msg: `Ocurrió un imprevisto interno | hable con soporte`}],
+          errors: [{ msg: status < 500 ? error.message : `Ocurrió un imprevisto interno | hable con soporte`}],
         });
     }
 }

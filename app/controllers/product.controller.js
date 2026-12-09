@@ -19,6 +19,7 @@ const { attachAvailabilityToStocks } = require('../services/stock-availability.s
 const { applyExplicitEffect } = require('../services/inventory-posting.service');
 const { verifyLocationsIntegrity } = require('../services/stock-kardex-integrity.service');
 const { sendReportPdf } = require('../services/pdf/report-pdf.service');
+const { transferMermaCategoryWhere } = require('../helpers/transfer-merma-category');
 
 const ExcelJS = require("exceljs");
 
@@ -539,9 +540,7 @@ const getProductsForSelect = async (req = request, res = response) => {
 
     const include = [];
     const categoryWhere = {};
-    const requestedCategoryType = mermas === 'true'
-      ? 'RAW_MATERIAL'
-      : category_type;
+    const requestedCategoryType = category_type;
     if (operationalContext) {
       categoryWhere.type = {
         [Op.in]: intersectAllowedCategoryTypes(
@@ -554,10 +553,7 @@ const getProductsForSelect = async (req = request, res = response) => {
     } else if (requestedCategoryType) {
       categoryWhere.type = requestedCategoryType;
     }
-    if (mermas === 'true') {
-      categoryWhere.name = 'MERMAS';
-      categoryWhere.status = true;
-    }
+    if (mermas === 'true') Object.assign(categoryWhere, transferMermaCategoryWhere());
     if (category_ids) {
       const ids = category_ids.split(",").map(Number);
       categoryWhere.id = { [Op.in]: ids };
@@ -592,6 +588,11 @@ const getProductsForSelect = async (req = request, res = response) => {
 
 const getDifferenceProductsForSelect = (req = request, res = response) => {
   req.query.category_ids = '22';
+  return getProductsForSelect(req, res);
+};
+
+const getMermaProductsForSelect = (req = request, res = response) => {
+  req.query.mermas = 'true';
   return getProductsForSelect(req, res);
 };
 
@@ -768,6 +769,7 @@ module.exports = {
   getOneProduct,
   getProductsForSelect,
   getDifferenceProductsForSelect,
+  getMermaProductsForSelect,
   getReportProductCostExcel, // ✅
   getReportProductCostPdf,
 };

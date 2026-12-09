@@ -1,8 +1,8 @@
 const jwt = require('jsonwebtoken');
 
-const generateJWT = ( id ) => {
+const generateJWT = ( id, sessionId = null ) => {
     return new Promise((resolve, reject ) => {
-        const payload = { id };
+        const payload = { id, ...(sessionId ? { sid: sessionId } : {}) };
         jwt.sign( payload, process.env.JWT_SECRET, { 
             expiresIn: process.env.EXPIREJWT.toString() //time expires JWT
         }, (err, token) => {

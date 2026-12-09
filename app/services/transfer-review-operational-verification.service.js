@@ -9,6 +9,7 @@ const {
   DetailsTransfers,
 } = require('../database/config');
 const { exactAdd, exactSubtract, exactCompare, exactMin, formatDecimalEsBo } = require('../helpers/number-formatter');
+const { transferMermaCategoryWhere } = require('../helpers/transfer-merma-category');
 
 
 const CLASSIFICATION_TYPE = 'NOTA_CLASIFICACION_MERMA';
@@ -95,7 +96,7 @@ const verifyClassification = async ({ note, detail, reference, quantity, transac
       association: 'product',
       required: true,
       attributes: ['id'],
-      include: [{ association: 'category', required: true, attributes: ['id'], where: { name: 'MERMAS' } }],
+    include: [{ association: 'category', required: true, attributes: ['id'], where: transferMermaCategoryWhere() }],
     }],
     transaction,
   });

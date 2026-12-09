@@ -29,14 +29,15 @@ test('separa proveedores del mismo producto y preserva importes y plantilla', as
   assert.equal(sheet.getCell('B5').value, 'PROVEEDOR');
   assert.equal(sheet.getCell('C7').value, 'Cobre');
   assert.equal(sheet.getCell('C8').value, 'Cobre');
-  assert.equal(sheet.getCell('K8').result, 500);
+  assert.equal(sheet.getCell('H10').result, 500);
 });
 
 test('stock filtra por productos comprados en la misma sucursal y valida identificadores', async () => {
   assert.deepEqual(stockProviderCondition({}), {});
   const condition = stockProviderCondition({ id_provider: '8', id_type_provider: '2' })[Op.and].val;
-  assert.match(condition, /"ViewKardex".id_product, "ViewKardex".id_sucursal/);
-  assert.match(condition, /SELECT d.id_product, i.id_sucursal/);
+  assert.match(condition, /EXISTS\s*\(/);
+  assert.match(condition, /d\.id_product = "ViewKardex"\.id_product/);
+  assert.match(condition, /i\.id_sucursal = "ViewKardex"\.id_sucursal/);
   assert.match(condition, /i.id_provider = 8 AND pr.id_type_provider = 2/);
   assert.throws(() => stockProviderCondition({ id_provider: '1 OR 1=1' }), { statusCode: 400 });
   await assert.rejects(buildPurchasesByBranchReport({ date1: '01-10-2026', date2: '08-10-2026', id_type_provider: 'bad' }), { statusCode: 400 });

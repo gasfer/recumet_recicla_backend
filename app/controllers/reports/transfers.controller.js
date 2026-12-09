@@ -21,6 +21,23 @@ second: "numeric", };
 
 const roundQuantity = (value) => formatDecimalEsBo(value || 0, 4);
 
+const buildTransferTraceability = (transfer) => {
+    const notes = transfer.reviewNotes || [];
+    const assignedTo = [...new Set(notes.map(note => note.assignedUser?.full_names).filter(Boolean))].join(', ');
+    const consolidatedBy = [...new Set(notes.map(note => note.resolvedUser?.full_names).filter(Boolean))].join(', ');
+    const authorizedBy = [...new Set(notes.flatMap(note => note.resolutionActions || []).map(action => action.approvedUser?.full_names).filter(Boolean))].join(', ');
+    return [
+        `Envia: ${transfer.user_send?.full_names || '-'}`,
+        `Transporta: ${transfer.transport_responsible || '-'}`,
+        `Pesa salida: ${transfer.sendWeighingUser?.full_names || '-'}`,
+        `Recibe: ${transfer.user_received?.full_names || '-'}`,
+        `Pesa recepcion: ${transfer.receivedWeighingUser?.full_names || '-'}`,
+        `Revision asignada: ${assignedTo || '-'}`,
+        `Consolida: ${consolidatedBy || '-'}`,
+        `Autoriza: ${authorizedBy || '-'}`,
+    ].join('\n');
+};
+
 moment.locale('es'); 
 
 const generatePdfReports = async (req = request, res = response) => {
@@ -39,7 +56,8 @@ const generatePdfReports = async (req = request, res = response) => {
                 {text:transfer?.observations_received, fontSize:8}, 
                 {text:transfer?.sucursal_send.name, fontSize:9}, 
                 {text:transfer?.sucursal_received.name, fontSize:9}, 
-                {text:transfer?.status == 'PENDING' ? 'PENDIENTE' : 'RECEPCIONADO', fontSize:9}, 
+            {text:transfer?.status == 'PENDING' ? 'PENDIENTE' : 'RECEPCIONADO', fontSize:9},
+            {text:buildTransferTraceability(transfer), fontSize:7},
             ];
             dataPdf[5].table.body.push(tableData);
         });
@@ -72,7 +90,7 @@ const dataPdfReturn = (auth) => [
         absolutePosition: { x:20, y: 95 },
         table: {
             headerRows: 1,
-            widths: [55,55,55,'*','*',80,80,68],
+            widths: [48,52,52,85,85,68,68,55,150],
             body: [
                 [
                     {text:'CÓDIGO', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
@@ -83,6 +101,7 @@ const dataPdfReturn = (auth) => [
                     {text:'SUCURSAL ENVIÓ', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
                     {text:'SUCURSAL RECEPCIÓN', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
                     {text:'ESTADO', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
+                    {text:'TRAZABILIDAD', fontSize:8 ,fillColor: '#eeeeee', bold:true},
                 ]
             ]   ,
             layout: 'lightHorizontalLines'
@@ -104,6 +123,12 @@ const generateExcelReports = async (req = request, res = response) => {
         SUCURSAL_ENVIÓ: '',
         SUCURSAL_RECEPCIÓN: '',
         ESTADO: '',
+        RESPONSABLE_ENVIO_Y_PESAJE: '',
+        RESPONSABLE_TRANSPORTE: '',
+        RESPONSABLE_RECEPCION_Y_PESAJE: '',
+        REVISION_ASIGNADA_A: '',
+        REVISION_CONSOLIDADA_POR: '',
+        DIFERENCIA_AUTORIZADA_POR: '',
       });
     }
     transfers.forEach(transfer => {
@@ -116,6 +141,12 @@ const generateExcelReports = async (req = request, res = response) => {
         SUCURSAL_ENVIÓ: transfer?.sucursal_send.name,
         SUCURSAL_RECEPCIÓN: transfer?.sucursal_received?.name,
         ESTADO: transfer?.status == 'PENDING' ? 'PENDIENTE' : 'RECEPCIONADO',
+        RESPONSABLE_ENVIO_Y_PESAJE: transfer.send_responsible || transfer.send_weighing_responsible || '',
+        RESPONSABLE_TRANSPORTE: transfer.transport_responsible || '',
+        RESPONSABLE_RECEPCION_Y_PESAJE: transfer.received_responsible || transfer.received_weighing_responsible || '',
+        REVISION_CONSOLIDADA_POR: (transfer.reviewNotes || []).filter(note => note.resolvedUser?.full_names).map(note => note.resolvedUser.full_names).join(', '),
+        REVISION_ASIGNADA_A: [...new Set((transfer.reviewNotes || []).map(note => note.assignedUser?.full_names).filter(Boolean))].join(', '),
+        DIFERENCIA_AUTORIZADA_POR: (transfer.reviewNotes || []).flatMap(note => note.resolutionActions || []).filter(action => action.approvedUser?.full_names).map(action => action.approvedUser.full_names).filter((name, index, names) => names.indexOf(name) === index).join(', '),
       }
       transfers_data.push(tableData);
     });
@@ -139,7 +170,15 @@ const generateExcelReports = async (req = request, res = response) => {
     worksheet.getColumn('E').width = 60; 
     worksheet.getColumn('F').width = 40; 
     worksheet.getColumn('G').width = 40; 
-    worksheet.getColumn('H').width = 25; 
+    worksheet.getColumn('H').width = 25;
+    worksheet.getColumn('I').width = 32;
+    worksheet.getColumn('J').width = 28;
+    worksheet.getColumn('K').width = 28;
+    worksheet.getColumn('L').width = 28;
+    worksheet.getColumn('M').width = 28;
+    worksheet.getColumn('N').width = 28;
+    worksheet.getColumn('O').width = 28;
+    worksheet.getColumn('P').width = 28;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename=traslados-report.xlsx`);
     workbook.xlsx.write(res)
@@ -179,6 +218,7 @@ const returnDataTransfer = async (params) => {
                 { date_send: whereDate }
             ]
         },
+        distinct: true,
         include: [
             {association: 'sucursal_send', attributes: ['name', 'city', 'email', 'cellphone'], include: [{ association: 'company', attributes: ['nit', 'email'] }]},
             {association: 'sucursal_received', attributes: ['name']},
@@ -186,6 +226,16 @@ const returnDataTransfer = async (params) => {
             {association: 'storage_received', attributes: ['name']},
             {association: 'user_send', attributes: ['full_names']},
             {association: 'user_received', attributes: ['full_names']},
+            {association: 'sendWeighingUser', attributes: ['full_names']},
+            {association: 'receivedWeighingUser', attributes: ['full_names']},
+            {association: 'reviewNotes', required: false, attributes: ['id', 'id_resolved_user', 'resolved_at'], include: [
+                { association: 'assignedUser', attributes: ['id', 'full_names'] },
+                { association: 'resolvedUser', attributes: ['id', 'full_names'] },
+                { association: 'resolutionActions', attributes: ['id', 'id_user', 'id_approved_user', 'approved_at'], include: [
+                    { association: 'user', attributes: ['id', 'full_names'] },
+                    { association: 'approvedUser', attributes: ['id', 'full_names'] },
+                ] },
+            ] },
         ]
     };
     return await Transfers.findAll(optionsDb);
@@ -198,11 +248,19 @@ const transferVoucherIncludes = [
     {association: 'storage_received', attributes: ['name']},
     {association: 'user_send', attributes: ['full_names']},
     {association: 'user_received', attributes: ['full_names']},
+    {association: 'sendWeighingUser', attributes: ['full_names']},
+    {association: 'receivedWeighingUser', attributes: ['full_names']},
     {association: 'scale', attributes: ['name']},
     { association: 'detailsTransfers', include: [
         { association: 'product', attributes: ['cod', 'name'], include: [{ association: 'unit', attributes: ['name', 'siglas'] }] },
     ] },
-    { association: 'reviewNotes', required: false, attributes: ['id', 'type', 'reconciliation_status', 'management_status'], include: [
+    { association: 'reviewNotes', required: false, attributes: ['id', 'type', 'reconciliation_status', 'management_status', 'id_assigned_user', 'id_resolved_user', 'resolved_at'], include: [
+        { association: 'assignedUser', attributes: ['full_names'] },
+        { association: 'resolvedUser', attributes: ['full_names'] },
+        { association: 'resolutionActions', attributes: ['id', 'id_user', 'id_approved_user', 'approved_at'], include: [
+            { association: 'user', attributes: ['full_names'] },
+            { association: 'approvedUser', attributes: ['full_names'] },
+        ] },
         { association: 'details', attributes: ['id', 'id_detail_transfer', 'quantity_difference', 'quantity_resolved'], include: [
             { association: 'inventoryHolds', attributes: ['quantity', 'disposition'] },
         ] },

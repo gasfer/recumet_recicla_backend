@@ -21,6 +21,7 @@ const {
 } = require('../constants/historical-transfer-difference');
 
 const { decimalToString, exactAdd, exactSubtract, exactCompare, exactMin, exactMax } = require('../helpers/number-formatter');
+const { transferMermaCategoryWhere, isTransferMermaCategory } = require('../helpers/transfer-merma-category');
 
 const operationError = (message, statusCode = 422) => Object.assign(new Error(message), { statusCode });
 const normalizeHistoricalQuantity = (value) => decimalToString(value || 0, 4);
@@ -378,9 +379,7 @@ const buildProjection = async (transfer, { transaction } = {}) => {
     const registeredProductId = unique[0]?.id_product || (transfer.reviewNotes || []).find(({ type }) => type === 'FALTANTE_PARA_REVISION')?.id_product || null;
     const registeredProduct = registeredProductId ? productMap.get(Number(registeredProductId)) : null;
     const validMerma = registeredProduct?.status !== false
-      && registeredProduct?.category?.status !== false
-      && registeredProduct?.category?.name === 'MERMAS'
-      && registeredProduct?.category?.type === 'RAW_MATERIAL';
+      && isTransferMermaCategory(registeredProduct?.category);
     const confidence = ambiguous ? CONFIDENCE.AMBIGUOUS : linked.length > 0 ? CONFIDENCE.LINKED : unique.length === 1 ? CONFIDENCE.UNIQUE_MATCH : CONFIDENCE.NOT_FOUND;
     const movementViews = unique.map((movement) => movementView(movement, shortageLinkedIds.has(Number(movement.id)) ? CONFIDENCE.LINKED : CONFIDENCE.UNIQUE_MATCH, productMap.get(Number(movement.id_product))));
     const totalPending = exactSubtract(expectedTotal, coveredTotal);
@@ -456,7 +455,7 @@ const getProjection = async (transferId, options = {}) => buildProjection(await 
 const validateMermaProduct = async (productId, transaction) => {
   const product = await Product.findOne({
     where: { id: productId, status: true },
-    include: [{ association: 'category', required: true, where: { name: 'MERMAS', type: 'RAW_MATERIAL', status: true } }],
+    include: [{ association: 'category', required: true, where: transferMermaCategoryWhere() }],
     transaction,
   });
   if (!product) throw operationError('Seleccione un producto activo de la categoría MERMAS de Materia Prima.');

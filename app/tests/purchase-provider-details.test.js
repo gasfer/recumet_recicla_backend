@@ -86,3 +86,19 @@ test('el total de la tabla separa kg de otras unidades y calcula el precio ponde
   const totals = await queryPurchaseReportTotals({ filterBy: 'MONTH', date1: '09', date2: '2026' });
   assert.deepEqual(totals, { total_amount: 120, kg_quantity: 15, kg_total: 150, kg_purchase_price: 10 });
 });
+
+test('el total de kilos aplica los filtros de producto y categor�a del reporte', async t => {
+  t.mock.method(db.Input, 'findAll', async options => {
+    const details = options.include.find(item => item.association === 'detailsInput');
+    const product = details.include.find(item => item.association === 'product');
+    assert.equal(details.required, true);
+    assert.equal(product.required, true);
+    assert.deepEqual(product.where.id_category[Op.in], ['3']);
+    assert.deepEqual(product.where.id[Op.in], ['4']);
+    return [];
+  });
+  const totals = await queryPurchaseReportTotals({
+    filterBy: 'MONTH', date1: '09', date2: '2026', category_ids: '3', id_products: '4',
+  });
+  assert.deepEqual(totals, { total_amount: 0, kg_quantity: 0, kg_total: 0, kg_purchase_price: null });
+});

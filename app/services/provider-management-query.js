@@ -168,6 +168,7 @@ function buildQuery(q, branchIds = null, { purchaseDetails = false, unpaginated 
     ${exportMetrics}
     filtered AS (SELECT ${MANAGEMENT_PROVIDER_FIELDS}, jsonb_build_object('code', t.code, 'name', t.name) type,
       jsonb_build_object('name', s.name) sector, jsonb_build_object('name', cat.name) category,
+      (SELECT pel.user_name FROM provider_edit_locks pel WHERE pel.provider_id = p.id AND pel.expires_at > NOW()) editing_user,
       l.date_voucher date_last_input, l.old_customer latest_old_customer, l.with_pickup latest_with_pickup,
       COALESCE(a.total_inputs, 0) total_inputs, COALESCE(a.total_amount, 0) total_amount,
       COALESCE(qj.total_kg, 0) total_products, COALESCE(qj.quantities, '[]'::jsonb) quantities,

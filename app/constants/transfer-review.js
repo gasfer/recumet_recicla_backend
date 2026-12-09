@@ -90,6 +90,14 @@ const REVIEW_PERMISSION_ACTIONS = Object.freeze({
 const REVIEW_PERMISSION_MODULE = 'TRANSFER_REVIEW';
 
 const AUTOMATIC_RECONCILIATION_REASONS = Object.freeze({
+  DIFERENCIA_VERIFICADA_SISTEMA: Object.freeze({
+    label: 'Cierre histórico: diferencia ya igualada; sin movimiento de inventario',
+    requiredReferences: Object.freeze([]),
+    solutions: Object.freeze({
+      EXCEDENTE_PARA_REVISION: Object.freeze(['CONFIRM_DIFFERENCE']),
+      FALTANTE_PARA_REVISION: Object.freeze(['CONFIRM_DIFFERENCE']),
+    }),
+  }),
   DIFERENCIA_BALANZAS: Object.freeze({
     label: 'Diferencia de peso entre balanzas',
     requiredReferences: Object.freeze([]),

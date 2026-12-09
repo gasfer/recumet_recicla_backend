@@ -1,4 +1,5 @@
 const { request, response } = require("express")
+const { randomUUID } = require('crypto');
 const { Output, sequelize, History ,Stock,Product,OutputBig,DetailsOutput,AccountsReceivable,AbonosAccountsReceivable,Sequelize,DetailsCajaSmall,CajaSmall,CjLedger} = require('../database/config');
 const paginate = require('../helpers/paginate');
 const { Op } = require('sequelize');
@@ -6,7 +7,7 @@ const get_num_request = require('../helpers/generate-cod');
 const { whereDateForType } = require('../helpers/where_range');
 const { outputListOrder } = require('../services/output-report-query.service');
 const { validaOpenCajaSmall } = require("../middlewares/validators/caja_small");
-const { postOperationalMovement } = require('../services/caja-ledger.service');
+const { postOperationalMovement, reverseOperationalMovements } = require('../services/caja-ledger.service');
 const { hasAvailableStock, validateOutgoingDetails } = require('../services/stock-availability.service');
 const { ValuedKardexService } = require('../services/valued-kardex.service');
 const { applyDerivedStockEffect } = require('../services/inventory-posting.service');
@@ -398,7 +399,7 @@ const newOutput = async (req = request, res = response) => {
         }
 
         const amountReceived = Number(output_data.pay_to_credit ? output_data.on_account : output_data.total) || 0;
-        await postOperationalMovement({ branchId: id_sucursal, userId: req.userAuth.id, userRole: req.userAuth.role, cashboxType: output_data.cashbox_type, direction: 'IN', amount: amountReceived,
+        await postOperationalMovement({ branchId: id_sucursal, userId: req.userAuth.id, userRole: req.userAuth.role, cashboxType: output_data.cashbox_type, cashboxAccountId: output_data.id_cashbox_account, direction: 'IN', amount: amountReceived,
             paymentType: output_data.type_payment, bankId: output_data.id_bank, description: description_caja,
             sourceType: 'OUTPUT', sourceId: output.id, transaction: t, idempotencyKey: requestKey ? `OUTPUT-REQUEST-${requestKey}` : undefined });
         /* Ingreso histórico */
@@ -687,6 +688,22 @@ const updateOutput = async (req = request, res = response) => {
         }
 
         if (!hasMultipleCreditPayments) {
+            const oldCashDetails = await DetailsCajaSmall.findAll({
+                where: { description: { [Op.in]: oldCashDescriptions }, status: true },
+                order: [['id', 'ASC']],
+                transaction: t,
+                lock: t.LOCK.UPDATE,
+            });
+            await reverseOperationalMovements({
+                references: [
+                    { sourceType: 'OUTPUT', sourceId: output_old.id },
+                    ...oldAbonos.map((payment) => ({ sourceType: 'RECEIVABLE_PAYMENT', sourceId: payment.id })),
+                ],
+                legacyMovementIds: oldCashDetails.map((movement) => movement.id),
+                userId: req.userAuth.id,
+                reason: `Edición de venta #${output_old.cod}`,
+                transaction: t,
+            });
             const accountsReceivable_old = oldAccountsReceivable
                 ? await AccountsReceivable.findByPk(oldAccountsReceivable.id, { transaction: t })
                 : null;
@@ -798,40 +815,22 @@ const updateOutput = async (req = request, res = response) => {
                 }
             }
 
-            const oldCashDetails = await DetailsCajaSmall.findAll({
-                where: { description: { [Op.in]: oldCashDescriptions }, status: true },
-                order: [['id', 'ASC']],
+            await postOperationalMovement({
+                branchId: id_sucursal,
+                userId: req.userAuth.id,
+                userRole: req.userAuth.role,
+                cashboxType: output_data.cashbox_type,
+                cashboxAccountId: output_data.id_cashbox_account,
+                direction: 'IN',
+                amount: output_data.pay_to_credit ? output_data.on_account : output_data.total,
+                paymentType: output_data.type_payment,
+                bankId: output_data.id_bank,
+                description: `${description_caja} (EDICIÓN)`,
+                sourceType: 'OUTPUT',
+                sourceId: output_old.id,
                 transaction: t,
-                lock: t.LOCK.UPDATE,
+                idempotencyKey: `OUTPUT-UPDATE-${output_old.id}-${randomUUID()}`,
             });
-            const cashDetailData = {
-                date: new Date(),
-                type: 'INGRESO',
-                type_payment: output_data.type_payment,
-                id_bank: output_data.id_bank,
-                account_payment: output_data.account_output,
-                monto: output_data.pay_to_credit ? output_data.on_account : output_data.total,
-                description: description_caja,
-                status: true,
-            };
-
-            if (oldCashDetails.length) {
-                await oldCashDetails[0].update(cashDetailData, { transaction: t });
-                if (oldCashDetails.length > 1) {
-                    await DetailsCajaSmall.update({ status: false }, {
-                        where: { id: { [Op.in]: oldCashDetails.slice(1).map(detail => detail.id) } },
-                        transaction: t,
-                    });
-                }
-            } else {
-                const caja = await validaOpenCajaSmall(id_sucursal, req.userAuth.id, 'CHICA');
-                if (!caja) {
-                    const error = new Error('No se puede registrar el cobro: primero debe abrir Caja Chica.');
-                    error.statusCode = 422;
-                    throw error;
-                }
-                await DetailsCajaSmall.create({ ...cashDetailData, id_caja_small: caja.id }, { transaction: t });
-            }
         }
 
         await History.create({
@@ -901,7 +900,35 @@ const anularOutput = async (req = request, res = response) => {
         const {id_output} = req.params;
         const output_anular = await Output.findOne({
             where: { id:id_output, status:'ACTIVE' },
-            include: [{association: 'detailsOutput'}], transaction: t
+            include: [
+                { association: 'detailsOutput' },
+                { association: 'accounts_receivable', required: false, include: [{ association: 'abonosAccountsReceivable', required: false }] },
+            ], transaction: t
+        });
+        if (!output_anular) {
+            await t.rollback();
+            return res.status(404).json({ ok: false, errors: [{ msg: 'La venta activa no existe.' }] });
+        }
+        const accountReceivable = output_anular.accounts_receivable;
+        const receivablePayments = accountReceivable?.abonosAccountsReceivable || [];
+        const cashDescriptions = [
+            `POR VENTA #${output_anular.cod}`,
+            ...(accountReceivable?.cod ? receivablePayments.map((payment) => `POR ABONO CREDITO #${accountReceivable.cod} ABONO #${payment.id}`) : []),
+        ];
+        const legacyCajaDetails = await DetailsCajaSmall.findAll({
+            where: { description: { [Op.in]: cashDescriptions }, status: true },
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        await reverseOperationalMovements({
+            references: [
+                { sourceType: 'OUTPUT', sourceId: output_anular.id },
+                ...receivablePayments.map((payment) => ({ sourceType: 'RECEIVABLE_PAYMENT', sourceId: payment.id })),
+            ],
+            legacyMovementIds: legacyCajaDetails.map((movement) => movement.id),
+            userId: req.userAuth.id,
+            reason: `Anulación de venta #${output_anular.cod}`,
+            transaction: t,
         });
         output_anular.status = 'INACTIVE';   
         await output_anular.save({transaction: t});
@@ -926,21 +953,6 @@ const anularOutput = async (req = request, res = response) => {
             });
         }
         //**Cuenta por pagar */
-        const accountReceivable = await AccountsReceivable.findOne({
-            where: {id_output, status: true}, 
-            include: [{association: 'abonosAccountsReceivable'}],transaction: t
-        });
-        //**ANULAR CAJA y abonos*/
-        await DetailsCajaSmall.update({ status: false }, {
-            where: { description: `POR VENTA #${output_anular.cod}`},
-            transaction: t
-        });
-        for (const abono of accountReceivable?.abonosAccountsReceivable ?? []) {
-            await DetailsCajaSmall.update({ status: false }, {
-                where: { description: `POR ABONO CREDITO #${accountReceivable.cod} ABONO #${abono.id}`},
-                transaction: t
-            });
-        }
         //**anula cuenta por pagar y sus abonos, si existe */
         await AccountsReceivable.update({status:false},{where: {id_output, status: true}, transaction: t});
         await History.create({
@@ -962,9 +974,10 @@ const anularOutput = async (req = request, res = response) => {
     } catch (error) {
         await t.rollback();
         console.log('ERROR ANULAR VENTA: ' + error);
-        return res.status(500).json({
+        const status = error.statusCode || 500;
+        return res.status(status).json({
           ok: false,
-          errors: [{ msg: `Ocurrió un imprevisto interno | hable con soporte`}],
+          errors: [{ msg: status < 500 ? error.message : `Ocurrió un imprevisto interno | hable con soporte`}],
         });  
     }
 }

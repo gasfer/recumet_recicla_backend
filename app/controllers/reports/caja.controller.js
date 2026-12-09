@@ -1,7 +1,9 @@
 const { buildCashVoucher } = require('../../helpers/generator-pdf/cash-voucher.document');
 const { sendReportPdf } = require('../../services/pdf/report-pdf.service');
 const { companyData, money, field } = require('../../helpers/generator-pdf/operation-voucher.document');
-const { CajaSmall, CjSessionBalance, CjLedger, CjDailyClose, CjExpense } = require('../../database/config');
+const { CajaSmall, CjSessionBalance, CjLedger, CjDailyClose, CjExpense, Sucursal } = require('../../database/config');
+const { Op } = require('sequelize');
+const { whereDateForType } = require('../../helpers/where_range');
 const path = require('path');
 const fs = require('fs');
 const moment = require('moment');
@@ -29,6 +31,8 @@ const canAccessCashbox = (user, cashboxType) => {
         return ['CAJA', 'CAJACHICA'].includes(module) && permission.status !== false && Boolean(permission.view || permission.create || permission.reports);
     });
 };
+const canAccessSession = (user, session) => Boolean(session)
+    && (Number(user?.id) === Number(session.id_user) || ['ADMINISTRADOR', 'DESARROLLADOR'].includes(user?.role));
 
 
 const printCaja = async (req = request, res = response) =>{
@@ -40,6 +44,7 @@ const printCaja = async (req = request, res = response) =>{
         ]});
         if (!caja_small) return res.status(404).json({ ok: false, errors: [{ msg: 'No se encontró la sesión de Caja.' }] });
         if (!canAccessBranch(req.userAuth, caja_small.id_sucursal)) return res.status(403).json({ ok: false, errors: [{ msg: 'No tienes permiso para exportar la Caja de esta sucursal.' }] });
+        if (!canAccessSession(req.userAuth, caja_small)) return res.status(403).json({ ok: false, errors: [{ msg: 'Solo puedes exportar tu propia sesion de Caja.' }] });
         if (!canAccessCashbox(req.userAuth, caja_small.cashbox_type || 'CHICA')) return res.status(403).json({ ok: false, errors: [{ msg: 'No tienes permiso para exportar esta caja.' }] });
         if (caja_small.cashbox_type === 'MAYOR' && req.userAuth?.role !== 'ADMINISTRADOR') return res.status(403).json({ ok: false, errors: [{ msg: 'Solo un administrador puede exportar una Caja Mayor.' }] });
         const total_movements = await getTotalesAndMovements(caja_small.id,caja_small.monto_apertura);
@@ -68,6 +73,7 @@ const exportCajaExcel = async (req = request, res = response) => {
         if (!caja) return res.status(404).json({ ok: false, errors: [{ msg: 'No se encontró la sesión de Caja.' }] });
 
         if (!canAccessBranch(req.userAuth, caja.id_sucursal)) return res.status(403).json({ ok: false, errors: [{ msg: 'No tienes permiso para exportar la Caja de esta sucursal.' }] });
+        if (!canAccessSession(req.userAuth, caja)) return res.status(403).json({ ok: false, errors: [{ msg: 'Solo puedes exportar tu propia sesion de Caja.' }] });
         if (!canAccessCashbox(req.userAuth, caja.cashbox_type || 'CHICA')) return res.status(403).json({ ok: false, errors: [{ msg: 'No tienes permiso para exportar esta caja.' }] });
         if (caja.cashbox_type === 'MAYOR' && req.userAuth?.role !== 'ADMINISTRADOR') return res.status(403).json({ ok: false, errors: [{ msg: 'Solo un administrador puede exportar una Caja Mayor.' }] });
         const totals = await getTotalesAndMovements(caja.id, caja.monto_apertura);
@@ -111,16 +117,29 @@ const exportCajaExcel = async (req = request, res = response) => {
             sheet.addImage(logo, { tl: { col: 0.35, row: 0.2 }, ext: { width: 54, height: 54 } });
         }
         sheet.addRow([]).height = 6;
-        const infoHeader = sheet.addRow(['CONCEPTO', caja.cashbox_type === 'MAYOR' ? 'DETALLE' : 'MONTO (Bs)', '', '']);
+        const infoHeader = sheet.addRow(caja.cashbox_type === 'MAYOR' ? ['CONCEPTO', 'DETALLE', '', ''] : ['CONCEPTO', 'MONEDA', 'MONTO', '']);
         infoHeader.getCell(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
         infoHeader.getCell(2).font = { bold: true, color: { argb: 'FFFFFFFF' } };
         infoHeader.getCell(1).fill = infoHeader.getCell(2).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF00A96B' } };
         const summaryRows = caja.cashbox_type === 'MAYOR' ? [
             ['Caja Mayor', 'Ver saldos separados por cuenta y moneda en el detalle inferior'],
         ] : [
-            ['Monto apertura', Number(totals.monto_apertura)], ['Total ingresos', Number(totals.total_ingresos || 0)],
-            ['Total egresos', Number(totals.total_gastos || 0)], ['Saldo esperado', Number(totals.monto_apertura_mas_saldo)],
-            ['Monto contado al cierre', caja.monto_cierre == null ? 'Caja abierta' : Number(caja.monto_cierre)],
+            ...(totals.amounts_by_currency || []).flatMap(currency => {
+                const currencyCloseDetails = (totals.closeDetails || [])
+                    .filter(detail => String(detail.currency || detail.account?.currency || 'BOB').toUpperCase() === currency.currency);
+                const counted = currencyCloseDetails.reduce((sum, detail) => sum + Number(detail.counted_amount || 0), 0);
+                return [
+                    [`Apertura efectivo`, currency.currency, Number(currency.monto_apertura || 0)],
+                    [`Apertura banco / transferencia`, currency.currency, Number(currency.apertura_transferencia || 0)],
+                    [`Ingresos efectivo`, currency.currency, Number(currency.total_ingresos - currency.total_ingresos_transferencia)],
+                    [`Ingresos banco / transferencia`, currency.currency, Number(currency.total_ingresos_transferencia)],
+                    [`Egresos efectivo`, currency.currency, Number(currency.total_gastos - currency.total_gastos_transferencia)],
+                    [`Egresos banco / transferencia`, currency.currency, Number(currency.total_gastos_transferencia)],
+                    [`Saldo esperado efectivo`, currency.currency, Number(currency.monto_apertura_mas_saldo || 0)],
+                    [`Saldo esperado banco / transferencia`, currency.currency, Number(currency.total_transferencia || 0)],
+                    [`Monto contado al cierre`, currency.currency, currencyCloseDetails.length ? counted : currency.currency === 'BOB' && caja.monto_cierre != null ? Number(caja.monto_cierre) : caja.monto_cierre == null ? 'Caja abierta' : 'Sin conteo para esta moneda'],
+                ];
+            }),
         ];
         summaryRows.forEach(row => sheet.addRow(row));
         sheet.addRow([]);
@@ -165,9 +184,135 @@ const exportCajaExcel = async (req = request, res = response) => {
     }
 };
 
+const buildConsolidatedCashRows = async (req) => {
+    const { id_sucursal, id_user, cashbox_type = 'CHICA', status = '', currency = '', filterBy = 'MONTH', date1, date2 } = req.query;
+    const type = String(cashbox_type).toUpperCase();
+    if (!['CHICA', 'MAYOR'].includes(type)) throw Object.assign(new Error('Tipo de Caja inválido.'), { statusCode: 422 });
+    if (!canAccessCashbox(req.userAuth, type)) throw Object.assign(new Error('No tienes permiso para consultar este tipo de Caja.'), { statusCode: 403 });
+    if (type === 'MAYOR' && req.userAuth.role !== 'ADMINISTRADOR') throw Object.assign(new Error('Solo Administración puede consultar Caja Mayor.'), { statusCode: 403 });
+    if (id_sucursal && !canAccessBranch(req.userAuth, id_sucursal)) throw Object.assign(new Error('No tienes permiso para consultar esta sucursal.'), { statusCode: 403 });
+    if (!['ADMINISTRADOR', 'DESARROLLADOR'].includes(req.userAuth.role) && id_user && Number(id_user) !== Number(req.userAuth.id)) {
+        throw Object.assign(new Error('Solo puedes consultar tus propias sesiones.'), { statusCode: 403 });
+    }
+    const allowedBranches = (req.userAuth.assign_sucursales || []).filter(item => item.status !== false).map(item => Number(item.id_sucursal));
+    const where = {
+        cashbox_type: type,
+        date_apertura: whereDateForType(filterBy, date1, date2, '"CajaSmall"."date_apertura"'),
+        ...(id_sucursal ? { id_sucursal: Number(id_sucursal) } : {}),
+        ...(id_user ? { id_user: Number(id_user) } : {}),
+        ...(status === 'OPEN' || status === 'CLOSED' ? { session_state: status } : {}),
+    };
+    if (!['ADMINISTRADOR', 'DESARROLLADOR'].includes(req.userAuth.role)) {
+        where.id_user = req.userAuth.id;
+        where.id_sucursal = { [Op.in]: allowedBranches.length ? allowedBranches : [-1] };
+    }
+    const sessions = await CajaSmall.findAll({
+        where,
+        include: [
+            { association: 'sucursal', attributes: ['id', 'name', 'city'] },
+            { association: 'user', attributes: ['id', 'full_names'] },
+        ],
+        order: [['date_apertura', 'ASC'], ['id', 'ASC']],
+    });
+    const ids = sessions.map(session => Number(session.id));
+    if (!ids.length) return { rows: [], sessions, branch: null };
+    const [openings, ledger, closes] = await Promise.all([
+        CjSessionBalance.findAll({ where: { id_caja_small: { [Op.in]: ids } }, include: [{ association: 'account', attributes: ['id', 'name', 'currency'] }] }),
+        CjLedger.findAll({ where: { id_caja_small: { [Op.in]: ids } }, attributes: ['id_caja_small', 'id_cuenta', 'direction', 'amount', 'currency'] }),
+        CjDailyClose.findAll({ where: { id_caja_small: { [Op.in]: ids } }, include: [{ association: 'details', attributes: ['id_cuenta', 'currency', 'counted_amount', 'difference'] }] }),
+    ]);
+    const closeBySession = new Map(closes.map(close => [Number(close.id_caja_small), close]));
+    const rows = [];
+    for (const session of sessions) {
+        const balances = openings.filter(item => Number(item.id_caja_small) === Number(session.id));
+        const sessionClose = closeBySession.get(Number(session.id));
+        for (const balance of balances) {
+            const accountId = Number(balance.id_cuenta);
+            const currencyCode = String(balance.currency || balance.account?.currency || 'BOB').toUpperCase();
+            if (currency && currencyCode !== String(currency).toUpperCase()) continue;
+            const accountEntries = ledger.filter(item => Number(item.id_caja_small) === Number(session.id) && Number(item.id_cuenta) === accountId);
+            const inflows = accountEntries.filter(item => item.direction === 'IN').reduce((sum, item) => sum + Number(item.amount || 0), 0);
+            const outflows = accountEntries.filter(item => item.direction === 'OUT').reduce((sum, item) => sum + Number(item.amount || 0), 0);
+            const closeDetail = sessionClose?.details?.find(detail => Number(detail.id_cuenta) === accountId);
+            rows.push({
+                session_id: session.id, branch: session.sucursal?.name || `Sucursal ${session.id_sucursal}`,
+                user: session.user?.full_names || '-', cashbox_type: type,
+                opened: moment(session.date_apertura).format('DD/MM/YYYY HH:mm'),
+                closed: session.date_cierre ? moment(session.date_cierre).format('DD/MM/YYYY HH:mm') : 'Abierta',
+                status: session.session_state === 'OPEN' ? 'ABIERTA' : 'CERRADA',
+                account: balance.account?.name || `Cuenta ${accountId}`, currency: currencyCode,
+                opening: Number(balance.opening_amount || 0), inflows, outflows,
+                expected: Number(balance.opening_amount || 0) + inflows - outflows,
+                counted: closeDetail ? Number(closeDetail.counted_amount || 0) : null,
+                difference: closeDetail ? Number(closeDetail.difference || 0) : null,
+            });
+        }
+    }
+    const branch = id_sucursal ? await Sucursal.findByPk(Number(id_sucursal), { include: [{ association: 'company' }] }) : null;
+    return { rows, sessions, branch };
+};
+
+const reportCashHistoryPdf = async (req = request, res = response) => {
+    try {
+        const { rows, branch } = await buildConsolidatedCashRows(req);
+        const columns = [
+            { label: 'CAJA', width: 5 }, { label: 'SUCURSAL', width: 12 }, { label: 'RESPONSABLE', width: 12 },
+            { label: 'APERTURA', width: 12 }, { label: 'CIERRE', width: 12 }, { label: 'CUENTA', width: 13 },
+            { label: 'MONEDA', width: 5 }, { label: 'INICIAL', width: 8, align: 'right' }, { label: 'INGRESOS', width: 8, align: 'right' },
+            { label: 'EGRESOS', width: 8, align: 'right' }, { label: 'ESPERADO', width: 8, align: 'right' },
+            { label: 'CONTADO', width: 8, align: 'right' }, { label: 'DIF.', width: 6, align: 'right' }, { label: 'ESTADO', width: 7 },
+        ];
+        const amount = value => value == null ? '-' : Number(value).toLocaleString('es-BO', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+        const dataRows = rows.map(row => [row.session_id, row.branch, row.user, row.opened, row.closed, row.account, row.currency, amount(row.opening), amount(row.inflows), amount(row.outflows), amount(row.expected), amount(row.counted), amount(row.difference), row.status]);
+        await sendReportPdf(res, {
+            title: 'REPORTE CONSOLIDADO DE CAJA', paper: 'A4', orientation: 'landscape', reportTheme: 'cash',
+            company: branch ? { branchName: branch.name, city: branch.city, nit: branch.company?.nit, email: branch.email || branch.company?.email } : { branchName: 'TODAS LAS SUCURSALES' },
+            filters: [`Tipo: ${String(req.query.cashbox_type || 'CHICA').toUpperCase()}`, `Periodo: ${req.query.filterBy || 'MONTH'} ${req.query.date1 || ''} ${req.query.date2 ? 'a ' + req.query.date2 : ''}`, `Moneda: ${req.query.currency || 'Todas'}`, `Estado: ${req.query.status || 'Todos'}`, `Generado por: ${req.userAuth.full_names || ''}`],
+            sections: [{ title: 'RESUMEN POR SESIÓN, CUENTA Y MONEDA', columns, rows: dataRows.length ? dataRows : [['-', 'Sin sesiones para los filtros seleccionados', '', '', '', '', '', '', '', '', '', '', '', '']] }],
+        }, 'reporte-consolidado-caja.pdf');
+    } catch (error) {
+        console.error(error);
+        return res.status(error.statusCode || 500).json({ ok: false, errors: [{ msg: error.message || 'No se pudo generar el reporte consolidado de Caja.' }] });
+    }
+};
+
+const reportCashHistoryExcel = async (req = request, res = response) => {
+    try {
+        const { rows, branch } = await buildConsolidatedCashRows(req);
+        const workbook = new ExcelJS.Workbook();
+        workbook.creator = 'RECUMET S.R.L.';
+        const sheet = workbook.addWorksheet('Consolidado Caja', { views: [{ state: 'frozen', ySplit: 5 }], pageSetup: { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 } });
+        sheet.columns = [
+            { header: 'N° CAJA', key: 'session_id', width: 11 }, { header: 'SUCURSAL', key: 'branch', width: 25 }, { header: 'RESPONSABLE', key: 'user', width: 28 },
+            { header: 'TIPO', key: 'cashbox_type', width: 12 }, { header: 'APERTURA', key: 'opened', width: 20 }, { header: 'CIERRE', key: 'closed', width: 20 },
+            { header: 'ESTADO', key: 'status', width: 13 }, { header: 'CUENTA', key: 'account', width: 28 }, { header: 'MONEDA', key: 'currency', width: 10 },
+            { header: 'SALDO INICIAL', key: 'opening', width: 16 }, { header: 'INGRESOS', key: 'inflows', width: 16 }, { header: 'EGRESOS', key: 'outflows', width: 16 },
+            { header: 'ESPERADO', key: 'expected', width: 16 }, { header: 'CONTADO', key: 'counted', width: 16 }, { header: 'DIFERENCIA', key: 'difference', width: 16 },
+        ];
+        sheet.mergeCells('A1:O1'); sheet.getCell('A1').value = 'REPORTE CONSOLIDADO DE CAJA';
+        sheet.getCell('A1').font = { bold: true, size: 15, color: { argb: 'FF17324D' } };
+        sheet.mergeCells('A2:O2'); sheet.getCell('A2').value = `Sucursal: ${branch?.name || 'Todas'} | Tipo: ${req.query.cashbox_type || 'CHICA'} | Periodo: ${req.query.filterBy || 'MONTH'} ${req.query.date1 || ''} ${req.query.date2 ? 'a ' + req.query.date2 : ''} | Moneda: ${req.query.currency || 'Todas'} | Estado: ${req.query.status || 'Todos'}`;
+        sheet.mergeCells('A3:O3'); sheet.getCell('A3').value = `Generado por: ${req.userAuth.full_names || ''} | ${moment().format('DD/MM/YYYY HH:mm:ss')}`;
+        sheet.getRow(5).values = sheet.columns.map(column => column.header);
+        sheet.getRow(5).font = { bold: true, color: { argb: 'FF17324D' } };
+        sheet.getRow(5).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE6EDF2' } };
+        rows.forEach(row => sheet.addRow(row));
+        if (!rows.length) sheet.addRow({ branch: 'Sin sesiones para los filtros seleccionados' });
+        sheet.eachRow((row, rowNumber) => { if (rowNumber > 5) for (let col = 10; col <= 15; col++) row.getCell(col).numFmt = '#,##0.0000'; });
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', 'attachment; filename=reporte-consolidado-caja.xlsx');
+        await workbook.xlsx.write(res); res.end();
+    } catch (error) {
+        console.error(error);
+        return res.status(error.statusCode || 500).json({ ok: false, errors: [{ msg: error.message || 'No se pudo generar el Excel consolidado de Caja.' }] });
+    }
+};
+
 module.exports = {
     printCaja,
     exportCajaExcel,
+    reportCashHistoryPdf,
+    reportCashHistoryExcel,
 
 }
 

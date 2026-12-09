@@ -1,9 +1,9 @@
 const { Router } = require('express');
-const { Op } = require('sequelize');
+const { Op, QueryTypes } = require('sequelize');
 const db = require('../database/config');
 const { validarJWT } = require('../middlewares/validators/validar-jwt');
 const toUpperCaseConvert = require('../middlewares/touppercase-convert');
-const { getProviderPaginate, newProvider, updateProvider, activeInactiveProvider, getAllSectorProvider, newSectorProvider, deleteSectorProvider, getProviderByProductPaginate, getAllTypesProvider, getProviderAutocomplete, getPurchaseProviderAutocomplete, preRegisterProvider, checkDuplicateProvider, getProviderCommercialDetails, commercialValidationProvider, saveProviderDetail, deleteProviderDetail, resolveGoogleMapsLink, getProviderFrequencyAnalysis } = require('../controllers/provider.controller');
+const { getProviderPaginate, newProvider, updateProvider, acquireProviderEditLock, releaseProviderEditLock, activeInactiveProvider, getAllSectorProvider, newSectorProvider, deleteSectorProvider, getProviderByProductPaginate, getAllTypesProvider, getProviderAutocomplete, getPurchaseProviderAutocomplete, preRegisterProvider, checkDuplicateProvider, getProviderCommercialDetails, commercialValidationProvider, saveProviderDetail, deleteProviderDetail, resolveGoogleMapsLink, getProviderFrequencyAnalysis } = require('../controllers/provider.controller');
 const { getValidateCreate, getValidatePreRegister, getValidateUpdate, validateDelete, getValidateCreateSector, validateDeleteSector } = require('../middlewares/validators/provider');
 const { generateExcelProviders } = require('../controllers/reports/providers.controller');
 
@@ -17,6 +17,18 @@ const management = require('../controllers/provider-management.controller');
 const drafts = require('../controllers/provider-draft.controller');
 const { getProviderPurchases } = require('../controllers/provider-purchase-history.controller');
 const draftPermission = (req, res, next) => authorizeProviderAccess(req.params.key === 'new' || req.params.key?.endsWith('-newbranch') ? 'create' : 'update')(req, res, next);
+const preventConflictingProviderEdit = async (req, res, next) => {
+    try {
+        const locks = await db.sequelize.query(
+            'SELECT user_name FROM provider_edit_locks WHERE provider_id = :providerId AND expires_at > NOW() AND user_id <> :userId',
+            { replacements: { providerId: Number(req.params.id), userId: Number(req.userAuth?.id) }, type: QueryTypes.SELECT },
+        );
+        if (locks.length) return res.status(409).json({ ok: false, errors: [{ msg: `Proveedor en edición por ${locks[0].user_name}.` }] });
+        return next();
+    } catch (error) {
+        return res.status(500).json({ ok: false, errors: [{ msg: 'No se pudo verificar el bloqueo de edición del proveedor.' }] });
+    }
+};
 router.get('/drafts/:key', [validarJWT, draftPermission], drafts.read);
 router.put('/drafts/:key', [validarJWT, draftPermission], drafts.save);
 router.delete('/drafts/:key', [validarJWT, draftPermission], drafts.remove);
@@ -64,6 +76,8 @@ router.post('/registration-sheet', [validarJWT, authorizeProviderAccess('view')]
 
 router.get('/management/catalogs', [validarJWT, authorizeProviderAccess('view')], management.catalogs);
 router.get('/management', [validarJWT, authorizeProviderAccess('view')], management.search);
+router.post('/:id/edit-lock', [validarJWT, authorizeProviderAccess('update')], acquireProviderEditLock);
+router.delete('/:id/edit-lock', [validarJWT, authorizeProviderAccess('update')], releaseProviderEditLock);
 router.get('/:id/purchases', [validarJWT, authorizeProviderAccess('view')], getProviderPurchases);
 
 
@@ -121,15 +135,16 @@ router.post('/:id/certificate', [validarJWT, authorizeProviderAccess('update'), 
 router.put('/:id/commercial-validation', [
     validarJWT,
     authorizeProviderAccess('update'),
+    preventConflictingProviderEdit,
     authorizeCommercialProviderClassification,
     toUpperCaseConvert,
 ], commercialValidationProvider);
 
 for (const detail of ['branches', 'contacts', 'bank-accounts', 'materials']) {
     const kind = detail === 'bank-accounts' ? 'bankAccounts' : detail;
-    router.post(`/:id/${detail}`, [validarJWT, authorizeProviderAccess('update'), toUpperCaseConvert], saveProviderDetail(kind));
-    router.put(`/:id/${detail}/:detailId`, [validarJWT, authorizeProviderAccess('update'), toUpperCaseConvert], saveProviderDetail(kind));
-    router.delete(`/:id/${detail}/:detailId`, [validarJWT, authorizeProviderAccess('update')], deleteProviderDetail(kind));
+    router.post(`/:id/${detail}`, [validarJWT, authorizeProviderAccess('update'), preventConflictingProviderEdit, toUpperCaseConvert], saveProviderDetail(kind));
+    router.put(`/:id/${detail}/:detailId`, [validarJWT, authorizeProviderAccess('update'), preventConflictingProviderEdit, toUpperCaseConvert], saveProviderDetail(kind));
+    router.delete(`/:id/${detail}/:detailId`, [validarJWT, authorizeProviderAccess('update'), preventConflictingProviderEdit], deleteProviderDetail(kind));
 }
 
 
@@ -183,6 +198,7 @@ router.post('/', [
 router.put('/:id', [
     validarJWT,
     authorizeProviderAccess('update'),
+    preventConflictingProviderEdit,
     toUpperCaseConvert,
     getValidateUpdate
 ], updateProvider);

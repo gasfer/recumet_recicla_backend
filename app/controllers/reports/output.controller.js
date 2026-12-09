@@ -279,9 +279,10 @@ const generatePdfDetailsReports = async (req = request, res = response) => {
 }
 
 const resolveReportCompany = async idSucursal => {
-    const id = Number(idSucursal);
-    if (!Number.isInteger(id) || id <= 0) return { branchName: 'CASA MATRIZ' };
-    const branch = await Sucursal.findByPk(id, { include: [{ association: 'company', attributes: ['nit', 'email'] }] });
+    const ids = (Array.isArray(idSucursal) ? idSucursal : String(idSucursal || '').split(','))
+        .map(Number).filter(id => Number.isInteger(id) && id > 0);
+    if (ids.length !== 1) return { branchName: ids.length ? 'Varias sucursales' : 'CASA MATRIZ' };
+    const branch = await Sucursal.findByPk(ids[0], { include: [{ association: 'company', attributes: ['nit', 'email'] }] });
     return branch ? { branchName: branch.name, city: branch.city, nit: branch.company?.nit, email: branch.email || branch.company?.email } : { branchName: 'CASA MATRIZ' };
 };
 

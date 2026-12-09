@@ -110,6 +110,7 @@ const validaOpenCajaSmall = async (id_sucursal, id_user, cashbox_type = 'CHICA')
     const open_caja_small = await CajaSmall.findOne({
         where:{
             id_sucursal,
+            id_user,
             cashbox_type,
             session_state: 'OPEN'
         }

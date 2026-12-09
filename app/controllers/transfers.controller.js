@@ -22,6 +22,7 @@ const { hasAvailableStock, validateOutgoingDetails } = require('../services/stoc
 const automatedResolutionService = require('../services/automated-transfer-review-resolution.service');
 const transferCancellationService = require('../services/transfer-cancellation.service');
 const { getReceptionCancellationAvailability } = require('../services/transfer-cancellation-eligibility.service');
+const { transferMermaCategoryWhere } = require('../helpers/transfer-merma-category');
 const { ValuedKardexService } = require('../services/valued-kardex.service');
 const { applyDerivedStockEffect } = require('../services/inventory-posting.service');
 const { recordInventoryRejection } = require('../services/inventory-rejection-audit.service');
@@ -46,6 +47,16 @@ const getTransferFindOne = async (req = request, res = response) => {
                 {association: 'storage_received', attributes: ['name']},
                 {association: 'user_send', attributes: ['full_names']},
                 {association: 'user_received', attributes: ['full_names']},
+                {association: 'sendWeighingUser', attributes: ['id', 'full_names']},
+                {association: 'receivedWeighingUser', attributes: ['id', 'full_names']},
+                { association: 'reviewNotes', required: false, attributes: ['id', 'registry_number', 'type', 'id_assigned_user', 'id_resolved_user', 'resolved_at'], include: [
+                    { association: 'assignedUser', attributes: ['id', 'full_names'] },
+                    { association: 'resolvedUser', attributes: ['id', 'full_names'] },
+                    { association: 'resolutionActions', attributes: ['id', 'id_user', 'id_approved_user', 'approved_at'], include: [
+                        { association: 'user', attributes: ['id', 'full_names'] },
+                        { association: 'approvedUser', attributes: ['id', 'full_names'] },
+                    ] },
+                ] },
                 {association: 'detailsTransfers', include: [
                         { association: 'product',  attributes: [
                                 [sequelize.literal(`CONCAT("detailsTransfers->product"."cod",' - ' ,"detailsTransfers->product"."name")`), 'name'],
@@ -112,12 +123,16 @@ const getTransfersPaginate = async (req = request, res = response) => {
                     : { management_status: { [Op.ne]: 'ELIMINADA' } },
             include: [
                 { association: 'assignedUser', attributes: ['id', 'full_names'] },
+                { association: 'resolvedUser', attributes: ['id', 'full_names'] },
                 { association: 'details', attributes: ['id', 'id_detail_transfer', 'id_product', 'reconciliation_status', 'quantity_difference', 'quantity_resolved'], include: [
                     { association: 'product', attributes: ['id', 'cod', 'name'] },
                     { association: 'transferDetail', attributes: ['id', 'tolerance_decision', 'accounting_status'] },
                     { association: 'inventoryHolds', attributes: ['id', 'disposition'] },
                 ] },
-                { association: 'resolutionActions', attributes: ['id', 'management_status', 'operation_status'] },
+                { association: 'resolutionActions', attributes: ['id', 'management_status', 'operation_status', 'id_user', 'id_approved_user', 'approved_at'], include: [
+                    { association: 'user', attributes: ['id', 'full_names'] },
+                    { association: 'approvedUser', attributes: ['id', 'full_names'] },
+                ] },
             ],
         };
         const optionsDb = {
@@ -131,6 +146,8 @@ const getTransfersPaginate = async (req = request, res = response) => {
                 {association: 'storage_received', attributes: ['name']},
                 {association: 'user_send', attributes: ['full_names']},
                 {association: 'user_received', attributes: ['full_names']},
+                {association: 'sendWeighingUser', attributes: ['id', 'full_names']},
+                {association: 'receivedWeighingUser', attributes: ['id', 'full_names']},
                 reviewNotesInclude,
                 {association: 'detailsTransfers', include: [
                         { association: 'product',  attributes: [
@@ -204,6 +221,7 @@ const newTransfer = async (req = request, res = response ) => {
         const { id_sucursal_send, id_storage_send,id_sucursal_received, type_registry } = transfer_data;
         // La fecha debe reflejar el momento real del registro y no una fecha enviada por el cliente.
         transfer_data.date_send = new Date();
+        transfer_data.send_weighing_responsible = String(transfer_data.send_responsible || '').trim();
         const integrityLocations = transfer_details.map(({ id_product }) => ({ productId: id_product, sucursalId: id_sucursal_send, storageId: id_storage_send }));
         const beforeIntegrity = await Promise.all(integrityLocations.map((location) => getStockKardexIntegrity({ ...location, transaction: t })));
         const stockValidationErrors = await validateOutgoingDetails({ details: transfer_details, idSucursal: id_sucursal_send, idStorage: id_storage_send, transaction: t });
@@ -217,6 +235,7 @@ const newTransfer = async (req = request, res = response ) => {
             transfer_data.registry_number = get_num_request('SF-',count_transfers + 1,5);
         }
         transfer_data.id_user_send = req.userAuth.id;
+        transfer_data.id_user_send_weighed = req.userAuth.id;
         transfer_data.status = 'PENDING';
         /**Crear venta y cod */
         const transfer = await Transfers.create(transfer_data, { transaction: t });
@@ -314,7 +333,7 @@ const newTransfer = async (req = request, res = response ) => {
 const receivedTransfer = async (req = request, res = response ) => {
     const t = await sequelize.transaction();
     try {
-        const { id_transfer, id_storage_received, observations_received, date_received, details, id_merma_product } = req.body;
+        const { id_transfer, id_storage_received, observations_received, details, id_merma_product, received_responsible } = req.body;
         const transfer_received = await Transfers.findOne({
             where: { id:id_transfer, status:'PENDING' },
             include: [{association: 'detailsTransfers', include: [{ association: 'product', attributes: ['id', 'cod', 'name'] }]}], transaction: t,
@@ -350,7 +369,7 @@ const receivedTransfer = async (req = request, res = response ) => {
             }
             mermaProduct = await Product.findOne({
                 where: { id: Number(id_merma_product), status: true },
-                include: [{ association: 'category', required: true, where: { name: 'MERMAS', type: 'RAW_MATERIAL', status: true } }],
+                include: [{ association: 'category', required: true, where: transferMermaCategoryWhere() }],
                 transaction: t,
                 lock: t.LOCK?.UPDATE || true,
             });
@@ -359,10 +378,14 @@ const receivedTransfer = async (req = request, res = response ) => {
                 return res.status(422).json({ ok: false, errors: [{ msg: 'El producto seleccionado no está activo en la categoría MERMAS.' }] });
             }
         }
-        transfer_received.status = 'RECEIVED';   
+        const receivedAt = new Date();
+        transfer_received.status = 'RECEIVED';
         transfer_received.reception_attempt_key = randomUUID();
         transfer_received.id_user_received = req.userAuth.id;
-        if( new Date(transfer_received.date_send)  > new Date(date_received)) {
+        transfer_received.id_user_received_weighed = req.userAuth.id;
+        transfer_received.received_responsible = String(received_responsible || '').trim();
+        transfer_received.received_weighing_responsible = transfer_received.received_responsible;
+        if (new Date(transfer_received.date_send) > receivedAt) {
             await t.rollback();
             return res.status(422).json({
                 ok: false,
@@ -371,7 +394,7 @@ const receivedTransfer = async (req = request, res = response ) => {
         }
         transfer_received.id_storage_received = id_storage_received;
         transfer_received.observations_received = observations_received;
-        transfer_received.date_received = date_received;
+        transfer_received.date_received = receivedAt;
         await transfer_received.save({transaction: t});
         for (const receiptDetail of evaluatedDetails) {
             const { detail, quantityReceived: qtyReceived, observation: obs, tolerance } = receiptDetail;

@@ -20,6 +20,7 @@ const {
 } = require('./transfer-reconciliation-registration-verification.service');
 const { ACCOUNTING_STATUSES, TOLERANCE_DECISIONS } = require('../constants/transfer-reception-accounting');
 const { applyExplicitEffect } = require('./inventory-posting.service');
+const { transferMermaCategoryWhere } = require('../helpers/transfer-merma-category');
 
 const EPSILON = 0;
 const { exactAdd, exactSubtract, exactCompare, exactMin, exactMax, inventoryQuantity } = require('../helpers/number-formatter');
@@ -136,13 +137,18 @@ const buildSolutions = ({ note, detail, pending }, reasonCode = null) => {
   const transfer = note.transfer;
   const receiver = { source_sucursal_id: transfer.id_sucursal_received, source_storage_id: note.id_storage };
   const origin = { target_sucursal_id: transfer.id_sucursal_send, target_storage_id: transfer.id_storage_send };
+  const historicalClose = reasonCode === 'DIFERENCIA_VERIFICADA_SISTEMA';
   const confirmation = {
-    code: 'CONFIRM_DIFFERENCE', label: 'Confirmar diferencia sin movimiento adicional', operation_type: 'CONFIRMATION',
+    code: 'CONFIRM_DIFFERENCE',
+    label: historicalClose ? 'Cerrar diferencia histórica ya igualada' : 'Confirmar diferencia sin movimiento adicional',
+    operation_type: 'CONFIRMATION',
     specific_effect: RECONCILIATION_SPECIFIC_EFFECTS.CONFIRM_DIFFERENCE,
     quantity: pending, product_id: note.type === 'FALTANTE_PARA_REVISION' ? note.id_product : detail.id_product,
     product: note.type === 'FALTANTE_PARA_REVISION' ? note.registeredProduct : detail.product, ...receiver,
     requires_authorizer: true, required_references: [], inventory_effect: 'NONE',
-    warning: 'Se cerrará el pendiente sin crear documento ni movimiento de Kardex.',
+    warning: historicalClose
+      ? 'Solo cierra la diferencia histórica. No crea documentos ni modifica Stock o Kardex; registra la autorización y libera la retención pendiente.'
+      : 'Se cerrará el pendiente sin crear documento ni movimiento de Kardex.',
   };
   const solutions = note.type === 'FALTANTE_PARA_REVISION' ? [
     confirmation,
@@ -312,7 +318,7 @@ const createKardexEntry = async ({ productId, quantity, note, actorUserId, trans
 const createWasteEntry = async ({ productId, quantity, note, actorUserId, transaction }) => {
   const product = await Product.findOne({
     where: { id: productId, status: true },
-    include: [{ association: 'category', required: true, where: { name: 'MERMAS', type: 'RAW_MATERIAL', status: true } }],
+    include: [{ association: 'category', required: true, where: transferMermaCategoryWhere() }],
     transaction,
     lock: transaction.LOCK.UPDATE,
   });
@@ -378,20 +384,46 @@ const preview = async ({ noteId, detailId }) => {
   };
 };
 
-const settleDetail = async ({ context, quantity, actorUserId, transaction }) => {
+const settleDetail = async ({ context, quantity, actorUserId, transaction, allowLegacyHoldReconciliation = false }) => {
   const hold = await TransferReviewInventoryHold.findOne({
     where: { id_transfer_review_note_detail: context.detail.id, disposition: 'EN_REVISION' }, transaction, lock: transaction.LOCK.UPDATE,
   });
-  if (!hold || exactCompare(hold.quantity, quantity) < 0) throw automaticError('La retención disponible no coincide con el remanente.', 409);
-  const left = exactSubtract(hold.quantity, quantity);
-  if (exactCompare(left, EPSILON) <= 0) await hold.destroy({ transaction }); else { hold.quantity = left; await hold.save({ transaction }); }
+  const heldQuantity = exactAdd(hold?.quantity || 0, 0);
+  const holdMismatch = !hold || exactCompare(heldQuantity, quantity) !== 0;
+  if (holdMismatch && !allowLegacyHoldReconciliation) {
+    throw automaticError('La retención disponible no coincide con el remanente.', 409);
+  }
+  // Una confirmación sin movimiento se usa cuando Stock/Kardex ya fueron
+  // regularizados (por ejemplo, mediante una migración). En ese caso la
+  // retención heredada puede estar ausente o desfasada; se libera cualquier
+  // remanente activo y se deja constancia del ajuste en el evento de auditoría.
+  let holdReconciliation = null;
+  let releasedQuantity = quantity;
+  if (holdMismatch) {
+    holdReconciliation = {
+      disposition: 'EN_REVISION',
+      previous_quantity: heldQuantity,
+      expected_quantity: quantity,
+      released_quantity: heldQuantity,
+      mismatch: true,
+    };
+    if (hold) await hold.destroy({ transaction });
+    releasedQuantity = heldQuantity;
+  } else {
+    const left = exactSubtract(heldQuantity, quantity);
+    if (exactCompare(left, EPSILON) <= 0) await hold.destroy({ transaction }); else { hold.quantity = left; await hold.save({ transaction }); }
+  }
   const released = await TransferReviewInventoryHold.findOne({ where: { id_transfer_review_note_detail: context.detail.id, disposition: 'LIBERADO_POR_AJUSTE' }, transaction, lock: transaction.LOCK.UPDATE });
-  if (released) { released.quantity = exactAdd(released.quantity, quantity); await released.save({ transaction }); }
-  else await TransferReviewInventoryHold.create({
-    id_transfer_review_note_detail: context.detail.id, id_product: hold.id_product,
-    id_sucursal: hold.id_sucursal, id_storage: hold.id_storage,
-    id_created_user: actorUserId, quantity, disposition: 'LIBERADO_POR_AJUSTE',
-  }, { transaction });
+  if (exactCompare(releasedQuantity, 0) > 0) {
+    if (released) { released.quantity = exactAdd(released.quantity, releasedQuantity); await released.save({ transaction }); }
+    else await TransferReviewInventoryHold.create({
+      id_transfer_review_note_detail: context.detail.id,
+      id_product: hold?.id_product || context.detail.id_product,
+      id_sucursal: hold?.id_sucursal || context.note.id_sucursal,
+      id_storage: hold?.id_storage || context.note.id_storage,
+      id_created_user: actorUserId, quantity: releasedQuantity, disposition: 'LIBERADO_POR_AJUSTE',
+    }, { transaction });
+  }
   context.detail.quantity_resolved = exactAdd(context.detail.quantity_resolved || 0, quantity);
   const pendingAfter = exactMax(0, exactSubtract(context.detail.quantity_difference, context.detail.quantity_resolved));
   if (exactCompare(pendingAfter, EPSILON) <= 0) {
@@ -401,9 +433,8 @@ const settleDetail = async ({ context, quantity, actorUserId, transaction }) => 
   await context.detail.save({ transaction });
   const syncedNote = await workflow.syncNoteStatus(context.note.id, transaction);
   if (syncedNote.reconciliation_status === 'COMPLETADO') { syncedNote.resolved_at = new Date(); syncedNote.id_resolved_user = actorUserId; await syncedNote.save({ transaction }); }
-  return { pendingAfter, syncedNote };
+  return { pendingAfter, syncedNote, holdReconciliation };
 };
-
 const confirmInTransaction = async ({
   noteId, detailId, solutionCode, targetProductId, reasonCode, justification,
   documentReferences, authorizerUserId, detailVersion, quantity, idempotencyKey, actorUserId, transaction,
@@ -432,6 +463,9 @@ const confirmInTransaction = async ({
   if (exactCompare(requested, 0) <= 0 || exactCompare(requested, context.pending) > 0) throw automaticError('Cantidad inválida para el remanente actual.');
   const solution = buildSolutions(context, reasonCode).find(({ code }) => code === solutionCode);
   if (!solution) throw automaticError('La solución seleccionada no corresponde al motivo comprobado.');
+  if (solution.operation_type === 'CONFIRMATION' && exactCompare(requested, context.pending) !== 0) {
+    throw automaticError('La confirmación sin movimiento solo puede cerrar la diferencia completa. Para una conciliación parcial, registre la operación correctiva correspondiente.');
+  }
   const command = {
     productId: solution.product_id,
     targetProductId: solution.requires_target_product ? Number(targetProductId) : (solution.target_product_id || null),
@@ -476,20 +510,28 @@ const confirmInTransaction = async ({
   const pendingReception = operation.pendingReception === true;
   const settled = pendingReception
     ? { pendingAfter: context.pending, syncedNote: context.note }
-    : await settleDetail({ context, quantity: requested, actorUserId, transaction });
-  const { pendingAfter, syncedNote } = settled;
+    : await settleDetail({
+      context, quantity: requested, actorUserId, transaction,
+      allowLegacyHoldReconciliation: solution.operation_type === 'CONFIRMATION' && reasonCode === 'DIFERENCIA_VERIFICADA_SISTEMA',
+    });
+  const { pendingAfter, syncedNote, holdReconciliation } = settled;
   const integrity = await stockKardexIntegrity.verifyLocationsIntegrity({
     locations: reconciliationLocations({ command, operationType: solution.operation_type }),
     transaction,
   });
 
-  const event = await workflow.createEvent(context.note.id, actorUserId, 'CONCILIACION_AUTOMATICA', operation.type === 'CONFIRMATION'
-    ? 'Diferencia confirmada sin movimiento adicional de inventario.'
-    : `Operación ${operation.type} #${operation.document.cod} creada automáticamente.`, {
+  const eventDescription = operation.type === 'CONFIRMATION' && reasonCode === 'DIFERENCIA_VERIFICADA_SISTEMA'
+    ? 'Diferencia verificada por corrección del sistema. Se cerró el ciclo sin modificar Stock ni Kardex; la integridad de los saldos fue comprobada.'
+    : operation.type === 'CONFIRMATION'
+      ? 'Diferencia confirmada sin movimiento adicional de inventario.'
+      : `Operación ${operation.type} #${operation.document.cod} creada automáticamente.`;
+  const event = await workflow.createEvent(context.note.id, actorUserId, 'CONCILIACION_AUTOMATICA', eventDescription, {
     action_id: action.id, detail_id: context.detail.id, operation_type: operation.type,
     operation_id: operation.document.id, movement_ids: operation.movements.map(({ id }) => id), pending_after: pendingAfter,
     reason_code: reasonCode, operational_justification: String(justification).trim(),
     document_references: references, executor_user_id: actorUserId, authorizer_user_id: authorizer.id,
+    hold_reconciliation: holdReconciliation,
+    inventory_effect: solution.inventory_effect,
     specific_effect: solution.specific_effect, applied_effect: solution.specific_effect,
     integrity,
   }, transaction);

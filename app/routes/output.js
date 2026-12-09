@@ -7,6 +7,9 @@ const { validateOutputCommandRequest } = require('../middlewares/validate-output
 const { printOutputVoucher, generatePdfReports, generateExcelReports, generatePdfDetailsReports, generateExcelDetailsReports } = require('../controllers/reports/output.controller');
 const { PRODUCT_ACCESS_CONTEXTS } = require('../constants/product-category-access');
 const { authorizeProductCategoryAccess, detailProductIds } = require('../middlewares/authorize-product-category-access');
+const { authorizeModulePermission } = require('../middlewares/authorize-module-permission');
+const { restrictReportBranches, authorizeReportRecordBranch } = require('../middlewares/authorize-report-branch-scope');
+const { Output } = require('../database/config');
 
 const router = Router();
 
@@ -134,7 +137,9 @@ router.delete('/anular/:id_output', [
  */
 router.get('/pdf/voucher/:id_output', [
     validarJWT,
+    authorizeModulePermission('REPORTE VENTAS', 'reports'),
     validateIdOutput,
+    authorizeReportRecordBranch(Output, 'id_output'),
 ], printOutputVoucher);
 
 /**
@@ -149,6 +154,8 @@ router.get('/pdf/voucher/:id_output', [
  */
 router.get('/pdf', [
     validarJWT,
+    authorizeModulePermission('REPORTE VENTAS', 'reports'),
+    restrictReportBranches,
 ], generatePdfReports);
 
 /**
@@ -163,6 +170,8 @@ router.get('/pdf', [
  */
 router.get('/pdf/details', [
     validarJWT,
+    authorizeModulePermission('REPORTE VENTAS', 'reports'),
+    restrictReportBranches,
 ], generatePdfDetailsReports);
 
 /**
@@ -177,6 +186,8 @@ router.get('/pdf/details', [
  */
 router.get('/excel', [
     validarJWT,
+    authorizeModulePermission('REPORTE VENTAS', 'reports'),
+    restrictReportBranches,
 ], generateExcelReports);
 
 /**
@@ -191,6 +202,8 @@ router.get('/excel', [
  */
 router.get('/excel/details', [
     validarJWT,
+    authorizeModulePermission('REPORTE VENTAS', 'reports'),
+    restrictReportBranches,
 ], generateExcelDetailsReports);
 
 

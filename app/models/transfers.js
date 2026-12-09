@@ -12,6 +12,8 @@ module.exports = (sequelize, DataTypes) => {
       Transfers.belongsTo(models.Storage, {as: 'storage_received',  foreignKey:'id_storage_received'});
       Transfers.belongsTo(models.User,    {as: 'user_send',     foreignKey:'id_user_send'});
       Transfers.belongsTo(models.User,    {as: 'user_received',     foreignKey:'id_user_received'});
+      Transfers.belongsTo(models.User,    {as: 'sendWeighingUser', foreignKey:'id_user_send_weighed'});
+      Transfers.belongsTo(models.User,    {as: 'receivedWeighingUser', foreignKey:'id_user_received_weighed'});
       Transfers.hasMany(models.DetailsTransfers,{as: 'detailsTransfers', foreignKey:'id_transfer'});
       Transfers.hasMany(models.TransferReviewNote,{as: 'reviewNotes', foreignKey:'id_transfer'});
       Transfers.hasMany(models.TransferHistoricalDifferenceCompletion,{as: 'historicalDifferenceCompletions', foreignKey:'id_transfer'});
@@ -37,6 +39,13 @@ module.exports = (sequelize, DataTypes) => {
     id_storage_received: DataTypes.INTEGER,
     id_user_send: DataTypes.INTEGER,
     id_user_received: DataTypes.INTEGER,
+    send_responsible: DataTypes.STRING(160),
+    send_weighing_responsible: DataTypes.STRING(160),
+    transport_responsible: DataTypes.STRING(160),
+    received_responsible: DataTypes.STRING(160),
+    received_weighing_responsible: DataTypes.STRING(160),
+    id_user_send_weighed: DataTypes.INTEGER,
+    id_user_received_weighed: DataTypes.INTEGER,
     status: DataTypes.STRING,
 
     type_registry: DataTypes.STRING,

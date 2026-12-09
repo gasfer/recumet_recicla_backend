@@ -1,6 +1,6 @@
 const { Router } = require('express');
 const { check } = require('express-validator');
-const { login, renewToken } = require('../controllers/auth.controller');
+const { login, renewToken, closeSession, updateSessionContext, getActiveSessions, revokeSession } = require('../controllers/auth.controller');
 const { validatedResponse } = require('../middlewares/validated-response');
 const { validarJWT } = require('../middlewares/validators/validar-jwt');
 
@@ -128,6 +128,11 @@ router.post('/refresh', [
     validatedResponse,
     validarJWT
 ], renewToken);
+
+router.post('/logout', [validarJWT], closeSession);
+router.put('/session-context', [validarJWT], updateSessionContext);
+router.get('/sessions', [validarJWT], getActiveSessions);
+router.delete('/sessions/:id', [validarJWT], revokeSession);
 
 
 module.exports = router;

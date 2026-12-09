@@ -1,14 +1,16 @@
 const { response, request } = require('express');
-const { CajaSmall,sequelize, DetailsCajaSmall,History, CjCaja, CjAccount, CjAccountAssignment, CjSessionBalance, CjLedger, CjDailyClose, CjDailyCloseDetail, CjExpense, CjExpenseCategory, CjExpenseAttachment, PlantPersonnel, PlantPersonnelBranch, Sucursal } = require('../database/config');
+const { CajaSmall,sequelize, DetailsCajaSmall,History, CjCaja, CjAccount, CjAccountAssignment, CjSessionBalance, CjLedger, CjDailyClose, CjDailyCloseDetail, CjExpense, CjExpenseCategory, CjExpenseAttachment, PlantPersonnel, PlantPersonnelBranch, Sucursal, AbonosAccountsPayable, AccountsPayable, User } = require('../database/config');
 const paginate = require('../helpers/paginate');
 const { Op } = require('sequelize');
 const { whereDateForType } = require('../helpers/where_range');
+const { cashCategoryContribution } = require('../services/caja-summary.service');
 const { validaOpenCajaSmall } = require('../middlewares/validators/caja_small');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const NotificationService = require('../services/notification.service');
 const { normalizeAccountAmounts, assertAccountsMatch } = require('../services/caja-account-balances.service');
+const { isSessionOverdue, sessionDay, todayInBolivia, localDayBounds, assertSessionCurrent } = require('../services/cashbox-session-policy.service');
 
 const money = value => Number(Number(value || 0).toFixed(4));
 const apiError = (res, status, msg) => res.status(status).json({ ok: false, errors: [{ msg }] });
@@ -58,7 +60,15 @@ const getSessionAccounts = async (session, transaction, lock = false) => {
     return (await getAssignedAccounts(session.id_caja, transaction, lock)).filter(account => allowedIds.has(Number(account.id)));
 };
 
-const canAccessSession = (user, session) => canAccessCashbox(user, session?.cashbox_type || 'CHICA', 'view') || canAccessCashbox(user, session?.cashbox_type || 'CHICA', 'create');
+const canAccessSession = (user, session) => {
+    if (!session) return false;
+    const permitted = canAccessCashbox(user, session.cashbox_type || 'CHICA', 'view') || canAccessCashbox(user, session.cashbox_type || 'CHICA', 'create');
+    const ownsSession = Number(user?.id) === Number(session.id_user);
+    return permitted && (ownsSession || ['ADMINISTRADOR', 'DESARROLLADOR'].includes(user?.role));
+};
+const canOperateSession = (user, session, action = 'create') => Boolean(session)
+    && Number(user?.id) === Number(session.id_user)
+    && canAccessCashbox(user, session.cashbox_type || 'CHICA', action);
 const canViewExpenseManagement = (user, type = 'CHICA') => {
     if (normalizeCashboxType(type) === 'MAYOR') return canAccessCashbox(user, 'MAYOR', 'view') || canAccessCashbox(user, 'MAYOR', 'create');
     if (canAccessCashbox(user, 'CHICA', 'view')) return true;
@@ -76,13 +86,15 @@ const getAccountExpected = async (sessionId, accountId, transaction) => {
 
 const getCajasSmall = async (req = request, res = response) => {
     try {
-        const {query, page, limit, type, id_sucursal,id_user, filterBy, date1, date2,orderNew, cashbox_type = 'CHICA'} = req.query;
+        const {query, page, limit, type, id_sucursal,id_user, filterBy, date1, date2,orderNew, cashbox_type = 'CHICA', status = ''} = req.query;
         const cashboxType = normalizeCashboxType(cashbox_type);
         if (!canAccessCashbox(req.userAuth, cashboxType, 'view') && !canAccessCashbox(req.userAuth, cashboxType, 'create')) return apiError(res, 403, `No tienes permiso para consultar Caja ${cashboxType}.`);
         if (id_sucursal && !canAccessBranch(req.userAuth, id_sucursal)) return apiError(res, 403, 'No tienes permiso para consultar esta sucursal.');
         if (invalidRequestedCashboxType(cashbox_type)) return apiError(res, 422, 'cashbox_type debe ser CHICA o MAYOR.');
         const allowedBranches = (req.userAuth.assign_sucursales || []).filter(item => item.status !== false).map(item => item.id_sucursal);
         const branchFilter = id_sucursal ? { id_sucursal } : ['ADMINISTRADOR', 'DESARROLLADOR'].includes(req.userAuth.role) ? {} : { id_sucursal: { [Op.in]: allowedBranches.length ? allowedBranches : [-1] } };
+        const sessionOwnerFilter = ['ADMINISTRADOR', 'DESARROLLADOR'].includes(req.userAuth.role)
+            ? (id_user ? { id_user } : {}) : { id_user: req.userAuth.id };
         const whereDate = whereDateForType(filterBy,date1, date2, '"CajaSmall"."date_apertura"');
         const optionsDb = {
             order: [orderNew],
@@ -90,7 +102,8 @@ const getCajasSmall = async (req = request, res = response) => {
                 [Op.and]: [
                     branchFilter,
                     { cashbox_type: cashboxType },
-                    id_user     ? { id_user } : {},
+                    ...(status === 'OPEN' || status === 'CLOSED' ? [{ session_state: status }] : []),
+                    sessionOwnerFilter,
                     { date_apertura: whereDate }
                 ]
             },
@@ -102,6 +115,13 @@ const getCajasSmall = async (req = request, res = response) => {
         let cajas_small = await paginate(CajaSmall, page, limit, type, query, optionsDb); 
         for (const caja_small of cajas_small.data) {
             caja_small.dataValues.total_movements =  await getTotalesAndMovements(caja_small.id,caja_small.monto_apertura);
+            const close = await CjDailyClose.findOne({ where: { id_caja_small: caja_small.id }, include: [{ association: 'details', include: [{ association: 'account', attributes: ['currency'] }] }] });
+            const closeByCurrency = new Map();
+            for (const detail of close?.details || []) {
+                const currency = String(detail.currency || detail.account?.currency || 'BOB').toUpperCase();
+                closeByCurrency.set(currency, money((closeByCurrency.get(currency) || 0) + Number(detail.counted_amount || 0)));
+            }
+            caja_small.dataValues.close_amounts_by_currency = [...closeByCurrency].map(([currency, amount]) => ({ currency, amount }));
         }
         return res.status(200).json({
             ok: true,
@@ -157,7 +177,12 @@ const getCajaAccounts = async (req = request, res = response) => {
         if (!canAccessBranch(req.userAuth, id_sucursal)) return apiError(res, 403, 'No tienes permiso para consultar la Caja de esta sucursal.');
         const caja = await CjCaja.findOne({ where: { id_sucursal, cashbox_type: cashboxType, status: true }, include: [{ association: 'sucursal', attributes: ['name', 'city'] }] });
         if (!caja) return apiError(res, 404, 'No existe una Caja activa para la sucursal.');
-        const session = await CajaSmall.findOne({ where: { id_sucursal, cashbox_type: cashboxType, session_state: 'OPEN' }, include: [{ association: 'user', attributes: ['full_names'] }] });
+        const branchSession = await CajaSmall.findOne({ where: { id_sucursal, session_state: 'OPEN' }, include: [{ association: 'user', attributes: ['full_names'] }] });
+        const session = branchSession
+            && Number(branchSession.id_user) === Number(req.userAuth.id)
+            && String(branchSession.cashbox_type || 'CHICA') === cashboxType
+            ? branchSession
+            : null;
         if (session && !canAccessSession(req.userAuth, session)) return apiError(res, 403, 'No tienes permiso para acceder a esta Caja.');
         const assigned = accountsForCashbox(await getAssignedAccounts(caja.id), cashboxType);
         const accounts = session ? accountsForCashbox(await getSessionAccounts(session), cashboxType) : assigned;
@@ -177,10 +202,47 @@ const getCajaAccounts = async (req = request, res = response) => {
             total.expected_amount = money(total.expected_amount + account.expected_amount);
             totals.set(account.currency, total); return totals;
         }, new Map()).values()];
-        return res.status(200).json({ ok: true, id_caja_small: session?.id || null, session_state: session?.session_state || 'CLOSED', session: session ? { id: session.id, date_apertura: session.date_apertura, responsible: session.user?.full_names || '-', cashbox_type: session.cashbox_type || 'CHICA' } : null, branch: { name: caja.sucursal?.name || '', city: caja.sucursal?.city || '' }, accounts: result, availableAccounts: session ? undefined : assigned.map(account => ({ id_cuenta: account.id, code: account.code, name: account.name, type: account.type, currency: account.currency })), totalsByCurrency });
+        const sessionSummary = item => item ? { id: item.id, id_user: item.id_user, is_owner: Number(item.id_user) === Number(req.userAuth.id), date_apertura: item.date_apertura, opened_by: item.user?.full_names || null, cashbox_type: item.cashbox_type || 'CHICA', is_overdue: isSessionOverdue(item), opened_day: sessionDay(item) } : null;
+        return res.status(200).json({ ok: true, id_caja_small: session?.id || null, session_state: session?.session_state || 'CLOSED', session: sessionSummary(session), branchSession: sessionSummary(branchSession), branch: { name: caja.sucursal?.name || '', city: caja.sucursal?.city || '' }, accounts: result, availableAccounts: session ? undefined : assigned.map(account => ({ id_cuenta: account.id, code: account.code, name: account.name, type: account.type, currency: account.currency })), totalsByCurrency });
     } catch (error) {
         console.log(error);
         return apiError(res, 500, 'Ocurrió un problema al consultar las cuentas de Caja.');
+    }
+}
+
+const getCajaPaymentAccounts = async (req = request, res = response) => {
+    try {
+        const id_sucursal = Number(req.query.id_sucursal);
+        const cashboxType = normalizeCashboxType(req.query.cashbox_type);
+        if (!Number.isInteger(id_sucursal) || id_sucursal < 1) return apiError(res, 422, 'Indica una sucursal v\u00e1lida.');
+        if (invalidRequestedCashboxType(req.query.cashbox_type)) return apiError(res, 422, 'cashbox_type debe ser CHICA o MAYOR.');
+        if (!canAccessBranch(req.userAuth, id_sucursal)) return apiError(res, 403, 'No tienes permiso para consultar cuentas de esta sucursal.');
+        const accountPaymentModules = new Set(['CUENTASPORPAGAR', 'CUENTASPORCOBRAR', 'COMPRAS', 'VENTAS', 'VENTA', 'SALIDAS', 'OUTPUT', 'OUTPUTS']);
+        const canPayAccounts = (req.userAuth.assign_permission || []).some(permission => {
+            const module = String(permission?.module || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z]/g, '');
+            return accountPaymentModules.has(module) && permission.status !== false && Boolean(permission.create);
+        });
+        const canViewCashbox = canAccessCashbox(req.userAuth, cashboxType, 'view') || canAccessCashbox(req.userAuth, cashboxType, 'create');
+        if (!canViewCashbox && !canPayAccounts && req.userAuth.role !== 'ADMINISTRADOR') return apiError(res, 403, `No tienes permiso para consultar las cuentas de Caja ${cashboxType}.`);
+
+        const caja = await CjCaja.findOne({ where: { id_sucursal, cashbox_type: cashboxType, status: true } });
+        if (!caja) return apiError(res, 404, `No existe una Caja ${cashboxType} activa para esta sucursal.`);
+        const session = await CajaSmall.findOne({ where: { id_sucursal, id_user: req.userAuth.id, cashbox_type: cashboxType, session_state: 'OPEN' } });
+        const assignedAccounts = accountsForCashbox(await getAssignedAccounts(caja.id), cashboxType);
+        const sessionAccountIds = session
+            ? new Set((await CjSessionBalance.findAll({ where: { id_caja_small: session.id }, attributes: ['id_cuenta'] })).map(row => Number(row.id_cuenta)))
+            : null;
+        const accounts = assignedAccounts
+            .filter(account => ['BANK', 'QR'].includes(String(account.type).toUpperCase())
+                && (String(account.type).toUpperCase() === 'QR' || account.id_bank)
+                && (!sessionAccountIds || sessionAccountIds.has(Number(account.id))))
+            .map(account => ({ id_cuenta: account.id, id_bank: account.id_bank, code: account.code, name: account.name,
+                account_reference: account.account_reference || null, type: account.type, currency: account.currency }));
+        return res.status(200).json({ ok: true, cashbox_type: cashboxType, id_caja_small: session?.id || null,
+            session_state: session?.session_state || 'CLOSED', session_overdue: isSessionOverdue(session), accounts });
+    } catch (error) {
+        console.error('No se pudieron consultar las cuentas de pago de Caja:', error);
+        return apiError(res, 500, 'Ocurri\u00f3 un problema al consultar las cuentas bancarias de Caja.');
     }
 }
 
@@ -475,7 +537,7 @@ const getCajaExpenses = async (req = request, res = response) => {
         const result = await CjExpense.findAndCountAll({
             where,
             include: [
-                { association: 'session', required: true, where: { cashbox_type: cashboxType, ...branchWhere }, attributes: ['id', 'id_sucursal', 'cashbox_type', 'date_apertura', 'date_cierre', 'session_state'], include: [{ association: 'sucursal', attributes: ['id', 'name'] }] },
+                { association: 'session', required: true, where: { cashbox_type: cashboxType, ...branchWhere, ...(['ADMINISTRADOR', 'DESARROLLADOR'].includes(userRole) ? {} : { id_user: req.userAuth.id }) }, attributes: ['id', 'id_user', 'id_sucursal', 'cashbox_type', 'date_apertura', 'date_cierre', 'session_state'], include: [{ association: 'sucursal', attributes: ['id', 'name'] }] },
                 { association: 'account', required: true, attributes: ['id', 'code', 'name', 'type', 'currency'] },
                 { association: 'category', required: true, attributes: ['id', 'name'] },
                 { association: 'user', required: true, attributes: ['id', 'full_names'] },
@@ -532,9 +594,10 @@ const createCajaExpense = async (req = request, res = response) => {
             const prior = await CjLedger.findOne({ where: { idempotency_key: `EXPENSE-${idempotencyKey}` }, transaction: t });
             if (prior) { await t.commit(); return res.status(200).json({ ok: true, repeated: true, id_gasto: prior.source_id }); }
         }
-        const session = await CajaSmall.findOne({ where: { id_sucursal, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
+        const session = await CajaSmall.findOne({ where: { id_sucursal, id_user: req.userAuth.id, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
         if (!session) { await t.rollback(); return apiError(res, 422, 'Debe existir una sesión de Caja abierta para registrar el gasto.'); }
-        if (!canAccessSession(req.userAuth, session)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para operar esta Caja.'); }
+        if (!canOperateSession(req.userAuth, session)) { await t.rollback(); return apiError(res, 403, 'Solo puedes registrar gastos en tu propia sesion abierta.'); }
+        try { assertSessionCurrent(session); } catch (error) { await t.rollback(); return apiError(res, error.statusCode, error.message); }
         const account = (await getSessionAccounts(session, t, true)).find(item => item.id === Number(id_cuenta));
         if (!account) { await t.rollback(); return apiError(res, 422, 'La cuenta no está activa o asignada a esta sucursal.'); }
         const category = await CjExpenseCategory.findOne({ where: { id: id_categoria, is_active: true, cashbox_type: cashboxType }, transaction: t });
@@ -579,8 +642,9 @@ const reverseCajaMovement = async (req = request, res = response) => {
         if (existing) { await t.rollback(); return apiError(res, 422, 'El movimiento ya tiene una reversión registrada.'); }
         const session = await CajaSmall.findByPk(original.id_caja_small, { transaction: t, lock: t.LOCK.UPDATE });
         if (!session || session.session_state !== 'OPEN') { await t.rollback(); return apiError(res, 422, 'El movimiento pertenece a una sesión cerrada; su arqueo es inmutable.'); }
-        if (!canAccessSession(req.userAuth, session)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para operar esta Caja.'); }
+        if (!canOperateSession(req.userAuth, session)) { await t.rollback(); return apiError(res, 403, 'Solo puedes modificar movimientos de tu propia sesion abierta.'); }
         const account = await CjAccount.findByPk(original.id_cuenta, { transaction: t });
+        try { assertSessionCurrent(session); } catch (error) { await t.rollback(); return apiError(res, error.statusCode, error.message); }
         const direction = original.direction === 'IN' ? 'OUT' : 'IN';
         if (direction === 'OUT') {
             const expected = await getAccountExpected(session.id, original.id_cuenta, t);
@@ -614,7 +678,7 @@ const uploadExpenseAttachment = async (req = request, res = response) => {
         if (!['application/pdf', 'image/jpeg', 'image/png'].includes(mime)) return apiError(res, 422, 'Solo se permiten comprobantes PDF, JPG o PNG.');
         const expense = await CjExpense.findByPk(id_gasto, { include: [{ association: 'session' }] });
         if (!expense) return apiError(res, 404, 'No se encontró el gasto para adjuntar el comprobante.');
-        if (!canAccessSession(req.userAuth, expense.session)) return apiError(res, 403, 'No tienes permiso para acceder a este comprobante de Caja.');
+        if (!canOperateSession(req.userAuth, expense.session)) return apiError(res, 403, 'Solo quien abrio la sesion puede adjuntar documentos a sus gastos.');
         if (!canAccessCashbox(req.userAuth, expense.session?.cashbox_type, 'create')) return apiError(res, 403, 'No tienes permiso para adjuntar documentos en esta Caja.');
         if (!canAccessBranch(req.userAuth, expense.session?.id_sucursal)) return apiError(res, 403, 'No tienes acceso a los documentos de esta sucursal.');
         const uploadRoot = process.env.RESOURCES_PATH ? path.resolve(process.env.RESOURCES_PATH) : path.join(__dirname, '../../uploads');
@@ -655,20 +719,153 @@ const getExpenseAttachments = async (req = request, res = response) => {
 
 
 const getTotalesAndMovements = async (id_caja_small, monto_apertura) => {
-    const total_ingresos = await DetailsCajaSmall.sum('monto', { where: {id_caja_small, type: 'INGRESO', status: true } }); // 50
-    const total_gastos = await DetailsCajaSmall.sum('monto', { where: {id_caja_small, type: 'GASTO', status: true } }); // 50
     const movementInclude = [{ association: 'account', attributes: ['id', 'name', 'currency', 'type'] }];
     const ingresos = await DetailsCajaSmall.findAll({ where: {id_caja_small, type: 'INGRESO', status: true }, include: movementInclude });
     const gastos = await DetailsCajaSmall.findAll({ where: {id_caja_small, type: 'GASTO', status: true }, include: movementInclude });
-    const saldo = Number(total_ingresos) - Number(total_gastos);
-    const monto_apertura_mas_saldo = Number(monto_apertura) + Number(saldo);
+    const entries = await CjLedger.findAll({
+        where: { id_caja_small },
+        include: [
+            { association: 'account', attributes: ['id', 'type', 'currency'] },
+            { association: 'movement', attributes: ['description', 'date'] },
+        ],
+        order: [['id', 'ASC']],
+    });
+    const originals = entries.filter(entry => !entry.reversal_of);
+    const byId = new Map(originals.map(entry => [Number(entry.id), entry]));
+    const paymentIds = [...new Set(originals.filter(entry => entry.source_type === 'SUPPLIER_PAYMENT').map(entry => Number(entry.source_id)).filter(Number.isFinite))];
+    const payments = paymentIds.length ? await AbonosAccountsPayable.findAll({
+        where: { id: { [Op.in]: paymentIds } },
+        attributes: ['id', 'date_abono'],
+        include: [{ association: 'accountsPayable', attributes: ['date_credit'] }],
+    }) : [];
+    const paymentById = new Map(payments.map(payment => [Number(payment.id), payment]));
+    const legacyPaymentLabels = [...new Set(originals
+        .filter(entry => entry.source_type === 'LEGACY_DETAIL' && String(entry.movement?.description || '').trim().toUpperCase().startsWith('PAGO '))
+        .map(entry => String(entry.movement.description).trim().slice(5).trim())
+        .filter(Boolean))];
+    const legacyPayables = legacyPaymentLabels.length ? await AccountsPayable.findAll({
+        where: { description: { [Op.in]: legacyPaymentLabels } },
+        attributes: ['description', 'date_credit'],
+    }) : [];
+    const legacyPayableByDescription = new Map(legacyPayables.map(account => [String(account.description).trim().toUpperCase(), account]));
+    const dayKey = value => {
+        if (!value) return null;
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return null;
+        return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/La_Paz', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+    };
+    const amountKeys = [
+        'total_ingresos', 'total_gastos',
+        'total_ventas_efectivo', 'total_ventas_transferencia',
+        'total_compras_efectivo', 'total_compras_transferencia',
+        'total_pagos_dia', 'total_pagos_dia_transferencia',
+        'total_pagos_atrasados', 'total_pagos_atrasados_transferencia',
+        'saldo', 'saldo_transferencia',
+        'total_ingresos_transferencia', 'total_gastos_transferencia',
+    ];
+    const amountsByCurrency = new Map();
+    const getCurrencyAmounts = currency => {
+        const code = String(currency || 'BOB').trim().toUpperCase() || 'BOB';
+        if (!amountsByCurrency.has(code)) {
+            amountsByCurrency.set(code, { currency: code, ...Object.fromEntries(amountKeys.map(key => [key, 0])) });
+        }
+        return amountsByCurrency.get(code);
+    };
+    const legacyAmounts = {
+        total_ingresos: 0, total_gastos: 0,
+        total_ventas_efectivo: 0, total_ventas_transferencia: 0,
+        total_compras_efectivo: 0, total_compras_transferencia: 0,
+        total_pagos_dia: 0, total_pagos_dia_transferencia: 0,
+        total_pagos_atrasados: 0, total_pagos_atrasados_transferencia: 0,
+        saldo: 0, saldo_transferencia: 0,
+        total_ingresos_transferencia: 0, total_gastos_transferencia: 0,
+    };
+    const valueOf = entry => Number(entry.amount || 0);
+    for (const entry of entries) {
+        const value = valueOf(entry);
+        const incoming = entry.direction === 'IN';
+        const sign = incoming ? 1 : -1;
+        const transfer = entry.account?.type !== 'CASH';
+        const reversal = Boolean(entry.reversal_of);
+        const original = reversal ? byId.get(Number(entry.reversal_of)) : entry;
+        let category = original?.source_type;
+        if (category === 'LEGACY_DETAIL') {
+            const description = String(original.movement?.description || '').trim().toUpperCase();
+            if (description.startsWith('POR VENTA #') || description.startsWith('POR ABONO CREDITO #')) category = 'OUTPUT';
+            else if (description.startsWith('COMPRA #') || description.startsWith('POR COMPRA #')) category = 'INPUT';
+            else if (description.startsWith('PAGO ')) category = 'SUPPLIER_PAYMENT';
+        }
+        const currencyAmounts = getCurrencyAmounts(entry.currency || entry.account?.currency);
+        if (incoming) currencyAmounts.total_ingresos += value;
+        else currencyAmounts.total_gastos += value;
+        if (transfer) {
+            currencyAmounts.saldo_transferencia += sign * value;
+            if (incoming) currencyAmounts.total_ingresos_transferencia += value;
+            else currencyAmounts.total_gastos_transferencia += value;
+        } else {
+            currencyAmounts.saldo += sign * value;
+        }
+        // Classify a reversal using the original direction, then subtract its
+        // contribution from the category subtotal. The reversal ledger row has
+        // the opposite direction, so using it directly would add the sale,
+        // purchase, or payment a second time.
+        const categoryDirection = reversal ? original?.direction : entry.direction;
+        if (['OUTPUT', 'RECEIVABLE_PAYMENT'].includes(category)) {
+            const saleAmount = cashCategoryContribution('sale', categoryDirection, value, reversal);
+            if (transfer) currencyAmounts.total_ventas_transferencia += saleAmount;
+            else currencyAmounts.total_ventas_efectivo += saleAmount;
+        }
+        if (category === 'INPUT') {
+            const purchaseAmount = cashCategoryContribution('expense', categoryDirection, value, reversal);
+            if (transfer) currencyAmounts.total_compras_transferencia += purchaseAmount;
+            else currencyAmounts.total_compras_efectivo += purchaseAmount;
+        }
+        if (category === 'SUPPLIER_PAYMENT') {
+            const payment = paymentById.get(Number(original.source_id));
+            const legacyDescription = String(original.movement?.description || '').trim().toUpperCase().startsWith('PAGO ')
+                ? String(original.movement.description).trim().slice(5).trim().toUpperCase()
+                : null;
+            const payable = payment?.accountsPayable || (legacyDescription ? legacyPayableByDescription.get(legacyDescription) : null);
+            const paymentDate = payment?.date_abono || original.movement?.date;
+            const isSameDay = dayKey(paymentDate) === dayKey(payable?.date_credit);
+            const paymentAmount = cashCategoryContribution('expense', categoryDirection, value, reversal);
+            if (isSameDay) {
+                if (transfer) currencyAmounts.total_pagos_dia_transferencia += paymentAmount;
+                else currencyAmounts.total_pagos_dia += paymentAmount;
+            } else {
+                if (transfer) currencyAmounts.total_pagos_atrasados_transferencia += paymentAmount;
+                else currencyAmounts.total_pagos_atrasados += paymentAmount;
+            }
+        }
+    }
+    const openingBalances = await CjSessionBalance.findAll({ where: { id_caja_small }, attributes: ['opening_amount', 'currency'], include: [{ association: 'account', attributes: ['type'] }] });
+    for (const opening of openingBalances) {
+        const bucket = getCurrencyAmounts(opening.currency || opening.account?.currency);
+        if (opening.account?.type === 'CASH') bucket.monto_apertura = Number(bucket.monto_apertura || 0) + Number(opening.opening_amount || 0);
+        else bucket.apertura_transferencia = Number(bucket.apertura_transferencia || 0) + Number(opening.opening_amount || 0);
+    }
+    const bobAmounts = getCurrencyAmounts('BOB');
+    if (!openingBalances.some(opening => opening.account?.type === 'CASH')) bobAmounts.monto_apertura = Number(monto_apertura || 0);
+    for (const bucket of amountsByCurrency.values()) {
+        for (const key of amountKeys) bucket[key] = Number(bucket[key].toFixed(4));
+        bucket.monto_apertura = Number(Number(bucket.monto_apertura || 0).toFixed(4));
+        bucket.apertura_transferencia = Number(Number(bucket.apertura_transferencia || 0).toFixed(4));
+        bucket.monto_apertura_mas_saldo = Number((bucket.monto_apertura + bucket.saldo).toFixed(4));
+        bucket.total_transferencia = Number((bucket.apertura_transferencia + bucket.saldo_transferencia).toFixed(4));
+    }
+    // Keep the original scalar contract as a BOB-only compatibility view.
+    // Consumers that need every currency must use amounts_by_currency.
+    const amounts = { ...legacyAmounts, ...(amountsByCurrency.get('BOB') || {}) };
+    for (const key of amountKeys) amounts[key] = Number(amounts[key] || 0);
+    const monto_apertura_bob = Number(amountsByCurrency.get('BOB')?.monto_apertura ?? monto_apertura ?? 0);
+    const monto_apertura_mas_saldo = Number((monto_apertura_bob + amounts.saldo).toFixed(4));
     return {
         id_caja_small,
-        total_ingresos,
-        total_gastos,
-        saldo,
-        monto_apertura:Number(monto_apertura),
+        ...amounts,
+        monto_apertura: monto_apertura_bob,
         monto_apertura_mas_saldo,
+        total_transferencia: Number(amountsByCurrency.get('BOB')?.total_transferencia || 0),
+        amounts_by_currency: [...amountsByCurrency.values()].sort((a, b) => a.currency.localeCompare(b.currency)),
         ingresos,
         gastos
     }
@@ -682,10 +879,46 @@ const openCajaSmall = async (req = request, res = response) => {
         if (!canAccessBranch(req.userAuth, id_sucursal)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para operar la Caja de esta sucursal.'); }
         if (!['CHICA', 'MAYOR'].includes(String(req.body.cashbox_type || 'CHICA').toUpperCase())) { await t.rollback(); return apiError(res, 422, 'Selecciona Caja Chica o Caja Mayor.'); }
         if (!canAccessCashbox(req.userAuth, cashboxType, 'create')) { await t.rollback(); return apiError(res, 403, `No tienes permiso para abrir Caja ${cashboxType}.`); }
+        const branch = await Sucursal.findByPk(id_sucursal, { transaction: t, lock: t.LOCK.UPDATE });
+        if (!branch) { await t.rollback(); return apiError(res, 404, 'La sucursal seleccionada no existe.'); }
         const caja = await CjCaja.findOne({ where: { id_sucursal, cashbox_type: cashboxType, status: true }, transaction: t, lock: t.LOCK.UPDATE });
         if (!caja) { await t.rollback(); return apiError(res, 422, 'No existe una Caja activa para la sucursal.'); }
-        const open = await CajaSmall.findOne({ where: { id_sucursal, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
-        if (open) { await t.rollback(); return apiError(res, 422, 'Ya existe una sesión de Caja abierta en esta sucursal.'); }
+        const open = await CajaSmall.findOne({
+            where: { id_sucursal, session_state: 'OPEN' },
+            include: [{ association: 'user', attributes: ['full_names'] }],
+            transaction: t, lock: t.LOCK.UPDATE,
+        });
+        if (open) {
+            const message = Number(open.id_user) === Number(id_user)
+                ? 'Ya tienes una sesión de Caja abierta en esta sucursal.'
+                : `La Caja de esta sucursal ya está abierta por ${open.user?.full_names || 'otro usuario'}. Solo puede haber una Caja abierta por sucursal.`;
+            await t.rollback(); return apiError(res, 409, message);
+        }
+        const isCashierOperator = !['ADMINISTRADOR', 'DESARROLLADOR'].includes(req.userAuth.role)
+            && (req.userAuth.role === 'LIQUIDACION_CAJA' || canAccessCashbox(req.userAuth, 'CHICA', 'create'));
+        if (isCashierOperator) {
+            // Serialize cashier openings across branches so two simultaneous requests cannot open two tills.
+            await User.findByPk(id_user, { transaction: t, lock: t.LOCK.UPDATE });
+            const otherBranchSession = await CajaSmall.findOne({
+                where: { id_user, session_state: 'OPEN' },
+                include: [{ association: 'user', attributes: ['full_names'] }],
+                transaction: t, lock: t.LOCK.UPDATE,
+            });
+            if (otherBranchSession) {
+                await t.rollback();
+                return apiError(res, 409, `Ya tienes una Caja abierta en la sucursal ${otherBranchSession.id_sucursal}. Debes cerrarla antes de abrir otra.`);
+            }
+        }
+        const dayBounds = localDayBounds(todayInBolivia());
+        const previousClosedToday = await CajaSmall.findOne({
+            where: { id_sucursal, session_state: 'CLOSED', date_cierre: { [Op.gte]: dayBounds.start, [Op.lt]: dayBounds.end } },
+            order: [['date_cierre', 'DESC']], transaction: t, lock: t.LOCK.UPDATE,
+        });
+        if (previousClosedToday && String(previousClosedToday.cashbox_type || 'CHICA') !== cashboxType) {
+            await t.rollback();
+            return apiError(res, 409, `Hoy ya se cerró Caja ${previousClosedToday.cashbox_type || 'CHICA'} en esta sucursal. Solo se permite reabrir esa misma caja.`);
+        }
+        const reopened = Boolean(previousClosedToday);
         const assignedAccounts = await getAssignedAccounts(caja.id, t, true);
         const accounts = accountsForCashbox(assignedAccounts, cashboxType);
         if (accounts.length !== assignedAccounts.length) { await t.rollback(); return apiError(res, 422, `La asignaci?n contiene cuentas incompatibles con Caja ${cashboxType}. Corrige las cuentas antes de abrir.`); }
@@ -709,17 +942,22 @@ const openCajaSmall = async (req = request, res = response) => {
         if (cashboxType === 'CHICA' && (cashAccounts.length !== 1 || cashAccounts[0].currency !== 'BOB')) { await t.rollback(); return apiError(res, 422, 'Caja Chica requiere una sola cuenta de efectivo en Bs.'); }
         if (cashboxType === 'MAYOR' && !cashAccounts.some(account => account.currency === 'BOB')) { await t.rollback(); return apiError(res, 422, 'Caja Mayor requiere una cuenta de efectivo en Bs; USD es opcional.'); }
         if (cashboxType === 'MAYOR' && new Set(cashAccounts.map(account => account.currency)).size !== cashAccounts.length) { await t.rollback(); return apiError(res, 422, 'Caja Mayor permite una sola cuenta de efectivo por moneda.'); }
-        if (cashboxType === 'CHICA' && bankAccounts.length !== 1) { await t.rollback(); return apiError(res, 422, 'Selecciona exactamente una cuenta bancaria en Bs para Caja Chica.'); }
+        if (cashboxType === 'CHICA' && bankAccounts.length > 1) { await t.rollback(); return apiError(res, 422, 'Caja Chica permite como máximo una cuenta bancaria en Bs.'); }
+        if (cashboxType === 'CHICA' && bankAccounts.some(account => account.currency !== 'BOB')) { await t.rollback(); return apiError(res, 422, 'La cuenta bancaria de Caja Chica debe estar en Bs.'); }
         if (cashboxType === 'MAYOR' && bankAccounts.length < 1) { await t.rollback(); return apiError(res, 422, 'Caja Mayor requiere al menos una cuenta bancaria.'); }
         if (cashboxType === 'MAYOR' && selectedAccounts.length !== accounts.length) { await t.rollback(); return apiError(res, 422, 'Registra saldo inicial para cada cuenta seleccionada de Caja Mayor.'); }
         const cashAmount = requested.get(cashAccounts.find(account => account.currency === 'BOB')?.id) || 0;
         const session = await CajaSmall.create({ date_apertura: new Date(), monto_apertura: cashAmount, id_user, id_sucursal, id_caja: caja.id, status: 'ABIERTO', session_state: 'OPEN', cashbox_type: cashboxType }, { transaction: t });
         const snapshots = selectedAccounts.map(account => ({ id_caja_small: session.id, id_cuenta: account.id, opening_amount: requested.get(account.id), currency: account.currency, id_user }));
         await CjSessionBalance.bulkCreate(snapshots, { transaction: t });
-        await History.create({ id_user, description: `APERTURA CAJA ${cashboxType} #${session.id}`, type: 'APERTURA CAJA', module: `CAJA ${cashboxType}`, id_sucursal, action: 'create', id_reference: session.id, status: true }, { transaction: t });
+        await History.create({ id_user, description: `${reopened ? `REAPERTURA CAJA ${cashboxType} (CIERRE ANTERIOR #${previousClosedToday.id})` : `APERTURA CAJA ${cashboxType}`} #${session.id}`, type: reopened ? 'REAPERTURA CAJA' : 'APERTURA CAJA', module: `CAJA ${cashboxType}`, id_sucursal, action: reopened ? 'reopen' : 'create', id_reference: session.id, status: true }, { transaction: t });
         await t.commit();
-        NotificationService.notifyAdmins({ title: `Apertura de Caja ${cashboxType}`, message: `Se abrió una sesión de Caja ${cashboxType} en la sucursal ${id_sucursal}.`, type: 'CAJA', level: 'INFO', id_reference: session.id }, null, id_user).catch(error => console.error('No se pudo emitir notificación de apertura de Caja:', error));
-        return res.status(201).json({ ok: true, msg: 'Caja abierta correctamente.', id_caja_small: session.id, balances: snapshots });
+        const notificationTitle = reopened ? `Reapertura de Caja ${cashboxType}` : `Apertura de Caja ${cashboxType}`;
+        const notificationMessage = reopened
+            ? `Se reabrió Caja ${cashboxType} en la sucursal ${id_sucursal} después del cierre #${previousClosedToday.id} realizado hoy.`
+            : `Se abrió Caja ${cashboxType} en la sucursal ${id_sucursal}.`;
+        NotificationService.notifyAdmins({ title: notificationTitle, message: notificationMessage, type: 'CAJA', level: reopened ? 'WARNING' : 'INFO', id_reference: session.id }, null, id_user).catch(error => console.error('No se pudo emitir notificación de apertura de Caja:', error));
+        return res.status(201).json({ ok: true, msg: reopened ? 'Caja reabierta correctamente. Se notificó a Administración.' : 'Caja abierta correctamente.', id_caja_small: session.id, balances: snapshots, reopened, previous_session_id: previousClosedToday?.id || null });
     } catch (error) {
         if (!t.finished) await t.rollback();
         console.log(error);
@@ -736,9 +974,10 @@ const newDetailCajaSmall = async (req = request, res = response) => {
         const id_user = req.userAuth.id;
         if (!canAccessCashbox(req.userAuth, cashboxType, 'create')) { await t.rollback(); return apiError(res, 403, `No tienes permiso para operar Caja ${cashboxType}.`); }
         if (!canAccessBranch(req.userAuth, id_sucursal)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para operar la Caja de esta sucursal.'); }
-        const caja_small = await CajaSmall.findOne({ where: { id_sucursal, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
+        const caja_small = await CajaSmall.findOne({ where: { id_sucursal, id_user, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
         if (!caja_small) { await t.rollback(); return apiError(res, 422, 'No hay una sesión de Caja abierta para esta sucursal.'); }
-        if (!canAccessSession(req.userAuth, caja_small)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para operar esta Caja.'); }
+        if (!canOperateSession(req.userAuth, caja_small)) { await t.rollback(); return apiError(res, 403, 'Solo puedes operar tu propia sesion de Caja.'); }
+        try { assertSessionCurrent(caja_small); } catch (error) { await t.rollback(); return apiError(res, error.statusCode, error.message); }
         const accounts = await getSessionAccounts(caja_small, t, true);
         const account = accounts.find(item => item.id === Number(id_cuenta)) || accounts.find(item => item.type === (type_payment === 'EFECTIVO' ? 'CASH' : 'BANK')) || accounts.find(item => item.type === 'CASH');
         if (!account) { await t.rollback(); return apiError(res, 422, 'Selecciona una cuenta activa asignada a esta sucursal.'); }
@@ -772,9 +1011,9 @@ const closeCajaSmall = async (req = request, res = response) => {
         const id_user = req.userAuth.id;
         if (!canAccessCashbox(req.userAuth, cashboxType, 'create')) { await t.rollback(); return apiError(res, 403, `No tienes permiso para cerrar Caja ${cashboxType}.`); }
         if (!canAccessBranch(req.userAuth, id_sucursal)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para cerrar la Caja de esta sucursal.'); }
-        const caja_small = await CajaSmall.findOne({ where: { id_sucursal, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
+        const caja_small = await CajaSmall.findOne({ where: { id_sucursal, id_user, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
         if (!caja_small) { await t.rollback(); return apiError(res, 422, 'No hay una sesión de Caja abierta para esta sucursal.'); }
-        if (!canAccessSession(req.userAuth, caja_small)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para cerrar esta Caja.'); }
+        if (!canOperateSession(req.userAuth, caja_small)) { await t.rollback(); return apiError(res, 403, 'Solo quien abrio la sesion puede cerrarla.'); }
         const accounts = await getSessionAccounts(caja_small, t, true);
         let requested;
         try {
@@ -802,7 +1041,8 @@ const closeCajaSmall = async (req = request, res = response) => {
         await CjDailyCloseDetail.bulkCreate(details.map(row => ({ ...row, id_cierre: close.id })), { transaction: t });
         caja_small.date_cierre = new Date(); caja_small.monto_cierre = money(monto_cierre); caja_small.status = 'CIERRE'; caja_small.session_state = 'CLOSED';
         await caja_small.save({ transaction: t });
-        await History.create({ id_user, description: `CIERRE CAJA ${cashboxType} #${caja_small.id}`, type: 'CIERRE CAJA', module: `CAJA ${cashboxType}`, id_sucursal, action: 'close', id_reference: close.id, status: true }, { transaction: t });
+        const lateCloseNote = isSessionOverdue(caja_small) ? ` (CIERRE EXTEMPORANEO; apertura ${sessionDay(caja_small)})` : '';
+        await History.create({ id_user, description: `CIERRE CAJA ${cashboxType} #${caja_small.id}${lateCloseNote}`, type: 'CIERRE CAJA', module: `CAJA ${cashboxType}`, id_sucursal, action: 'close', id_reference: close.id, status: true }, { transaction: t });
         await t.commit();
         NotificationService.notifyAdmins({ title: `Cierre de Caja ${cashboxType}`, message: `Se cerró la sesión #${caja_small.id} de Caja ${cashboxType} en la sucursal ${id_sucursal}.`, type: 'CAJA', level: details.some(row => row.difference !== 0) ? 'WARNING' : 'INFO', id_reference: close.id }, null, id_user).catch(error => console.error('No se pudo emitir notificación de cierre de Caja:', error));
         return res.status(201).json({ ok: true, msg: 'Caja cerrada correctamente.', cierre: close, balances: details });
@@ -820,9 +1060,10 @@ const editMontoAperturaCajaSmall = async (req = request, res = response) => {
         if (invalidRequestedCashboxType(req.body.cashbox_type)) { await t.rollback(); return apiError(res, 422, 'cashbox_type debe ser CHICA o MAYOR.'); }
         if (!canAccessCashbox(req.userAuth, cashboxType, 'update')) { await t.rollback(); return apiError(res, 403, `No tienes permiso para modificar Caja ${cashboxType}.`); }
         if (!canAccessBranch(req.userAuth, id_sucursal)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para modificar la Caja de esta sucursal.'); }
-        const cajaSmall = await CajaSmall.findOne({ where: { id_sucursal, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
+        const cajaSmall = await CajaSmall.findOne({ where: { id_sucursal, id_user: req.userAuth.id, cashbox_type: cashboxType, session_state: 'OPEN' }, transaction: t, lock: t.LOCK.UPDATE });
         if (!cajaSmall) { await t.rollback(); return apiError(res, 422, 'No hay una sesión de Caja abierta para esta sucursal.'); }
-        if (!canAccessSession(req.userAuth, cajaSmall)) { await t.rollback(); return apiError(res, 403, 'No tienes permiso para modificar esta Caja.'); }
+        if (!canOperateSession(req.userAuth, cajaSmall, 'update')) { await t.rollback(); return apiError(res, 403, 'Solo quien abrio la sesion puede modificar su saldo inicial.'); }
+        try { assertSessionCurrent(cajaSmall); } catch (error) { await t.rollback(); return apiError(res, error.statusCode, error.message); }
         const cash = await CjAccount.findOne({ where: { type: 'CASH', is_active: true }, include: [{ model: CjAccountAssignment, as: 'assignments', where: { id_caja: cajaSmall.id_caja, is_active: true }, attributes: [] }], transaction: t, lock: t.LOCK.UPDATE });
         if (!cash) { await t.rollback(); return apiError(res, 422, 'No existe una cuenta de efectivo activa en esta sucursal.'); }
         if (await CjLedger.count({ where: { id_caja_small: cajaSmall.id, id_cuenta: cash.id }, transaction: t })) { await t.rollback(); return apiError(res, 422, 'El saldo inicial no puede cambiar después de registrar movimientos.'); }
@@ -845,6 +1086,7 @@ module.exports = {
     getCajasSmall,
     getTotalDetailsCajasSmall,
     getCajaAccounts,
+    getCajaPaymentAccounts,
     saveCajaAccount,
     getExpenseCategories,
     getCajaPersonnel,

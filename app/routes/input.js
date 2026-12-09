@@ -11,11 +11,13 @@ const { PRODUCT_ACCESS_CONTEXTS } = require('../constants/product-category-acces
 const { authorizeProductCategoryAccess, detailProductIds } = require('../middlewares/authorize-product-category-access');
 const { authorizeModulePermission } = require('../middlewares/authorize-module-permission');
 const { validatePurchaseCommandRequest } = require('../middlewares/validate-purchase-command');
+const { restrictReportBranches, authorizeReportRecordBranch } = require('../middlewares/authorize-report-branch-scope');
+const { Input } = require('../database/config');
 
 const router = Router();
 const { exportPurchaseProviderDetails } = require('../controllers/reports/purchase-provider-details.controller');
 const { purchaseProviderCatalog } = require('../controllers/purchase-provider-catalog.controller');
-router.get('/purchase-report/excel-branch-product-provider', [validarJWT, authorizeModulePermission('REPORTE COMPRAS', 'reports')], exportPurchaseProviderDetails);
+router.get('/purchase-report/excel-branch-product-provider', [validarJWT, authorizeModulePermission('REPORTE COMPRAS', 'reports'), restrictReportBranches], exportPurchaseProviderDetails);
 router.get('/purchase-report/provider-catalog', [validarJWT, authorizeModulePermission('REPORTE COMPRAS', 'reports')], purchaseProviderCatalog);
 
 router.get('/operational-date', [validarJWT], getOperationalDate);
@@ -45,6 +47,7 @@ router.get('/', [
 router.get('/purchase-report', [
     validarJWT,
     authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], getPurchaseReport);
 
 /**
@@ -165,7 +168,9 @@ router.delete('/anular/:id_input', [
  */
 router.get('/pdf/voucher/:id_input', [
     validarJWT,
+    authorizeModulePermission('REPORTE COMPRAS', 'reports'),
     validateIdInput,
+    authorizeReportRecordBranch(Input, 'id_input'),
 ], printInputVoucher);
 
 /**
@@ -180,6 +185,8 @@ router.get('/pdf/voucher/:id_input', [
  */
 router.get('/pdf', [
     validarJWT,
+    authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePdfReports);
 
 /**
@@ -194,6 +201,8 @@ router.get('/pdf', [
  */
 router.get('/pdf/details', [
     validarJWT,
+    authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePdfDetailsReports);
 
 /**
@@ -208,6 +217,8 @@ router.get('/pdf/details', [
  */
 router.get('/pdf/details/cpp', [
     validarJWT,
+    authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePdfDetailsCPPReports);
 
 /**
@@ -222,36 +233,44 @@ router.get('/pdf/details/cpp', [
  */
 router.get('/excel', [
     validarJWT,
+    authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generateExcelReports);
 
 router.get('/purchase-report/excel', [
     validarJWT,
     authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePurchaseReportExcel);
 
 router.get('/purchase-report/pdf', [
     validarJWT,
     authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePurchaseReportPdf);
 
 router.get('/purchase-report/pdf/details', [
     validarJWT,
     authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePurchaseReportDetailsPdf);
 
 router.get('/purchase-report/pdf/details/cpp', [
     validarJWT,
     authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePurchaseReportDetailsPdfCpp);
 
 router.get('/purchase-report/excel/details', [
     validarJWT,
     authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePurchaseReportExcelDetails);
 
 router.get('/purchase-report/excel/summary-by-product', [
     validarJWT,
     authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generatePurchaseReportExcelDetails);
 
 /**
@@ -266,6 +285,8 @@ router.get('/purchase-report/excel/summary-by-product', [
  */
 router.get('/excel/details', [
     validarJWT,
+    authorizeModulePermission('REPORTE COMPRAS', 'reports'),
+    restrictReportBranches,
 ], generateExcelDetailsReports);
 
 

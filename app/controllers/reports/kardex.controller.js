@@ -155,7 +155,7 @@ const generatePdfReportsKardexFisico = async (
         const showZeroSaldo = req.query.showZeroSaldo === 'true';
         const filteredKardexes = showZeroSaldo
             ? kardexes
-            : kardexes.filter(k => Number(k.dataValues.quantity_saldo) > 0);
+            : kardexes.filter(k => Number(k.dataValues.quantity_saldo) !== 0);
 
         let dataPdf = dataPdfReturnKardexFisicoVerticalOnlyReciclen(
             req.userAuth,
@@ -451,9 +451,10 @@ const generatePdfReportsExistencia = async (req = request, res = response) => {
 };
 
 const resolveReportCompany = async idSucursal => {
-    const id = Number(idSucursal);
-    if (!Number.isInteger(id) || id <= 0) return { branchName: 'CASA MATRIZ' };
-    const branch = await Sucursal.findByPk(id, { include: [{ association: 'company', attributes: ['nit', 'email'] }] });
+    const ids = (Array.isArray(idSucursal) ? idSucursal : String(idSucursal || '').split(','))
+        .map(Number).filter(id => Number.isInteger(id) && id > 0);
+    if (ids.length !== 1) return { branchName: ids.length ? 'Varias sucursales' : 'CASA MATRIZ' };
+    const branch = await Sucursal.findByPk(ids[0], { include: [{ association: 'company', attributes: ['nit', 'email'] }] });
     return branch ? { branchName: branch.name, city: branch.city, nit: branch.company?.nit, email: branch.email || branch.company?.email } : { branchName: 'CASA MATRIZ' };
 };
 
@@ -806,7 +807,7 @@ const generateExcelReportsKardexFisico = async (req, res) => {
         const showZeroSaldo = req.query.showZeroSaldo === 'true';
         const filteredKardexes = showZeroSaldo
             ? kardexes
-            : kardexes.filter(k => Number(k.dataValues.quantity_saldo) > 0);
+            : kardexes.filter(k => Number(k.dataValues.quantity_saldo) !== 0);
 
         const workbook = new ExcelJS.Workbook();
         const worksheet = workbook.addWorksheet('Kardex Físico', {

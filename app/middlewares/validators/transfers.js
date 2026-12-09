@@ -31,6 +31,22 @@ const validationSchema =  {
     'transfer_data.id_sucursal_received': {
         custom: { options: idExistSucursal },
     },
+    'transfer_data.transport_responsible': {
+        trim: true,
+        notEmpty: { errorMessage: 'Indique quién es responsable de transportar la carga.' },
+        isLength: { options: { min: 3, max: 160 }, errorMessage: 'El responsable del transporte debe tener entre 3 y 160 caracteres.' },
+    },
+    'transfer_data.send_responsible': {
+        trim: true,
+        notEmpty: { errorMessage: 'Indique qui\u00e9n es responsable del env\u00edo.' },
+        isLength: { options: { min: 3, max: 160 }, errorMessage: 'El responsable del env\u00edo debe tener entre 3 y 160 caracteres.' },
+    },
+    'transfer_data.send_weighing_responsible': {
+        optional: { options: { nullable: true } },
+        trim: true,
+        notEmpty: { errorMessage: 'Indique qui\u00e9n realiz\u00f3 el pesaje de salida.' },
+        isLength: { options: { min: 3, max: 160 }, errorMessage: 'El responsable del pesaje de salida debe tener entre 3 y 160 caracteres.' },
+    },
     'transfer_data.type_registry': {
         isEmpty: {
             negated: true, errorMessage: "El tipo de registro es obligatorio",
@@ -102,6 +118,17 @@ const validationSchemaReceived =  {
             options: { strict: true },
             errorMessage: 'La fecha de recepción no tiene un formato válido. Vuelva a seleccionarla en el calendario.',
         },
+    },
+    received_responsible: {
+        trim: true,
+        notEmpty: { errorMessage: 'Indique qui\u00e9n recibe la carga.' },
+        isLength: { options: { min: 3, max: 160 }, errorMessage: 'El responsable de recepci\u00f3n debe tener entre 3 y 160 caracteres.' },
+    },
+    received_weighing_responsible: {
+        optional: { options: { nullable: true } },
+        trim: true,
+        notEmpty: { errorMessage: 'Indique qui\u00e9n realiz\u00f3 el pesaje de recepci\u00f3n.' },
+        isLength: { options: { min: 3, max: 160 }, errorMessage: 'El responsable del pesaje de recepci\u00f3n debe tener entre 3 y 160 caracteres.' },
     },
     id_storage_received: {
         notEmpty: { errorMessage: 'Seleccione el almacén donde ingresó el material.' },

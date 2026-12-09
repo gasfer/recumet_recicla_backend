@@ -8,6 +8,8 @@ const { PRODUCT_ACCESS_CONTEXTS } = require('../constants/product-category-acces
 const { authorizeProductCategoryAccess, classifiedProductIds } = require('../middlewares/authorize-product-category-access');
 const { validateClassifiedCommandRequest } = require('../middlewares/validate-classified-command');
 const { authorizeModulePermission } = require('../middlewares/authorize-module-permission');
+const { restrictReportBranches, authorizeReportRecordBranch } = require('../middlewares/authorize-report-branch-scope');
+const { Classified } = require('../database/config');
 
 const router = Router();
 
@@ -115,7 +117,9 @@ router.delete('/destroy/:id_classified', [
  */
 router.get('/pdf/voucher/:id_classified', [
     validarJWT,
+    authorizeModulePermission('CONSULTAR CLASIFICADOS', 'reports'),
     validateIdClassified,
+    authorizeReportRecordBranch(Classified, 'id_classified'),
 ], printClassifiedVoucher);
 
 /**
@@ -130,6 +134,8 @@ router.get('/pdf/voucher/:id_classified', [
  */
 router.get('/pdf', [
     validarJWT,
+    authorizeModulePermission('CONSULTAR CLASIFICADOS', 'reports'),
+    restrictReportBranches,
 ], generatePdfReports);
 
 /**
@@ -144,6 +150,8 @@ router.get('/pdf', [
  */
 router.get('/pdf/details', [
     validarJWT,
+    authorizeModulePermission('CONSULTAR CLASIFICADOS', 'reports'),
+    restrictReportBranches,
 ], generatePdfDetailsReports);
 
 /**
@@ -158,6 +166,8 @@ router.get('/pdf/details', [
  */
 router.get('/excel', [
     validarJWT,
+    authorizeModulePermission('CONSULTAR CLASIFICADOS', 'reports'),
+    restrictReportBranches,
 ], generateExcelReports);
 
 /**
@@ -172,6 +182,8 @@ router.get('/excel', [
  */
 router.get('/excel/details', [
     validarJWT,
+    authorizeModulePermission('CONSULTAR CLASIFICADOS', 'reports'),
+    restrictReportBranches,
 ], generateExcelDetailsReports);
 
 

@@ -1,4 +1,4 @@
-const { formatDecimalEsBo } = require('../../helpers/number-formatter');
+const { formatDecimalEsBo, exactAdd } = require('../../helpers/number-formatter');
 const { classifiedReportContext, classifiedExcel, titleFor } = require('../../services/classified-report-presentation.service');
 const { classifiedMaterialFilter } = require('../../services/classified-material-filter');
 const { buildOperationVoucher } = require('../../helpers/generator-pdf/operation-voucher.document');
@@ -7,7 +7,6 @@ const { tabularReport } = require('../../helpers/generator-pdf/tabular-report.ad
 const { Op } = require("sequelize");
 const { Classified, DetailsClassified, sequelize } = require('../../database/config');
 const moment = require('moment');
-const NumeroALetras = require("../../helpers/numeros-aletras");
 const { whereDateForType } = require("../../helpers/where_range");
 const { response, request } = require("express");
 const { getNumberDecimal } = require("../../helpers/company");
@@ -18,14 +17,21 @@ second: "numeric", };
 
 moment.locale('es'); 
 
+const quantityTotalsByUnit = (rows, unitFor, quantityFor) => {
+    const totals = new Map();
+    for (const row of rows) {
+        const unit = String(unitFor(row) || 'SIN UNIDAD').trim().toUpperCase();
+        totals.set(unit, exactAdd(totals.get(unit) || '0', quantityFor(row) || 0));
+    }
+    return [...totals.entries()].sort(([left], [right]) => left.localeCompare(right, 'es'));
+};
+
 const generatePdfReports = async (req = request, res = response) => {
     try {
         const { filterBy, date1, date2, id_sucursal} = req.query;
         const classifieds = await returnDataClassified(req.query);
         let dataPdf = dataPdfReturn(req.userAuth); //PDF 
-        let total = 0;
         classifieds.forEach(classified => {
-            total += Number(classified.quantity_product);
             const tableData = [
                 {text:classified?.cod, fontSize:9}, 
                 {text:moment(classified?.date_classified).format('DD/MM/YYYY HH:mm:ss'), fontSize:9}, 
@@ -35,21 +41,21 @@ const generatePdfReports = async (req = request, res = response) => {
                 {text:classified?.comments, fontSize:9}, 
                 {text:classified?.product?.name, fontSize:9}, 
                 {text:classified?.cost_product, fontSize:9}, 
+                {text:classified?.product?.unit?.siglas || 'SIN UNIDAD', fontSize:9, alignment: 'center'},
                 {text:classified?.quantity_product, fontSize:9, alignment: 'right'}, 
             ];
             dataPdf[5].table.body.push(tableData);
         });
-        dataPdf[5].table.body.push([
-            {colSpan: 8, text:`Cantidad Total:`,fontSize:10 , alignment: 'right'},
-            {text:''},
-            {text:''},
-            {text:''},
-            {text:''},
-            {text:''},
-            {text:''},
-            {text:''},
-            {text: `${Number(total)}`, bold: true, fontSize:10, alignment: 'right'}
-        ]);
+        const decimal = await getNumberDecimal();
+        for (const [unit, quantity] of quantityTotalsByUnit(classifieds, row => row.product?.unit?.siglas, row => row.quantity_product)) {
+            dataPdf[5].table.body.push([
+                {colSpan: 7, text: 'TOTAL POR UNIDAD', fontSize: 10, alignment: 'right', bold: true},
+                ...Array.from({ length: 6 }, () => ({ text: '' })),
+                {text: ''},
+                {text: unit, fontSize: 10, bold: true, alignment: 'center'},
+                {text: formatDecimalEsBo(Number(quantity), decimal), bold: true, fontSize: 10, alignment: 'right'},
+            ]);
+        }
         const formatDate1 = filterBy == 'MONTH' ? 'MM' : filterBy == 'YEAR' ? 'YYYY' : 'DD-MM-YYYY'; 
         const formatDate2 = filterBy == 'MONTH' ? 'YYYY' : 'DD-MM-YYYY';
         const document = tabularReport(dataPdf[5].table, {
@@ -73,7 +79,7 @@ const dataPdfReturn = (auth) => [
         absolutePosition: { x:20, y: 95 },
         table: {
             headerRows: 1,
-            widths: [60,70,50,55,50,'*','*',50,80],
+            widths: [60,70,50,55,50,'*','*',50,55,80],
             body: [
                 [
                     {text:'CÓDIGO', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
@@ -84,6 +90,7 @@ const dataPdfReturn = (auth) => [
                     {text:'COMENTARIOS', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
                     {text:'PRODUCTO', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
                     {text:'COSTO', alignment: 'center',fontSize:9,fillColor: '#eeeeee', bold:true}, 
+                    {text:'UNIDAD',alignment: 'center', fontSize:9,fillColor: '#eeeeee', bold:true},
                     {text:'CANTIDAD',alignment: 'right', fontSize:9,fillColor: '#eeeeee', bold:true},
                 ]
             ]   ,
@@ -131,7 +138,7 @@ const returnDataClassified = async (params) => {
             { association: 'sucursal', attributes: ['name', 'city', 'email'], include: [{ association: 'company', attributes: ['nit', 'email'] }] },
             { association: 'product',  attributes: [
                 [sequelize.literal(`CONCAT("product"."cod",' - ' ,"product"."name")`), 'name'],
-              ],
+              ], include: [{ association: 'unit', attributes: ['siglas'] }],
             },
             { association: 'user', attributes: ['full_names','number_document']},
         ]
@@ -145,23 +152,25 @@ const generatePdfDetailsReports = async (req = request, res = response) => {
         const decimal = await getNumberDecimal();
         const detailsClassified = await returnDataDetailsClassified(req.query);
         let dataPdf = dataDetailsPdfReturn(req.userAuth); //PDF 
-        let total = 0;
         detailsClassified.forEach(detail => {
-            total += Number(detail.dataValues.suma_quantity);
             const tableData = [
                 {text:detail?.product.cod, fontSize:9}, 
                 {text:detail?.product.name, fontSize:9}, 
+                {text:detail?.product.unit?.siglas || 'SIN UNIDAD', fontSize:9, alignment: 'center'},
                 {text:formatDecimalEsBo(Number(detail?.cost), decimal), fontSize:9, alignment: 'right'},  
                 {text:formatDecimalEsBo(Number(detail?.dataValues.suma_quantity), decimal), fontSize:9, alignment: 'right'}, 
             ];
             dataPdf[5].table.body.push(tableData);
         });
-        dataPdf[5].table.body.push([
-            {colSpan: 2, text:`TOTAL: ${NumeroALetras(total)}`},
-            {text:''},
-            {text:''},
-            {text: `${formatDecimalEsBo(Number(total), decimal)}`, bold: true, fontSize:10, alignment: 'right'}
-        ]);
+        for (const [unit, quantity] of quantityTotalsByUnit(detailsClassified, row => row.product?.unit?.siglas, row => row.dataValues?.suma_quantity)) {
+            dataPdf[5].table.body.push([
+                {colSpan: 2, text: 'TOTAL POR UNIDAD', fontSize: 10, alignment: 'right', bold: true},
+                {text: ''},
+                {text: unit, fontSize: 10, alignment: 'center', bold: true},
+                {text: ''},
+                {text: formatDecimalEsBo(Number(quantity), decimal), bold: true, fontSize: 10, alignment: 'right'},
+            ]);
+        }
         const formatDate1 = filterBy == 'MONTH' ? 'MM' : filterBy == 'YEAR' ? 'YYYY' : 'DD-MM-YYYY'; 
         const formatDate2 = filterBy == 'MONTH' ? 'YYYY' : 'DD-MM-YYYY';
         const document = tabularReport(dataPdf[5].table, {
@@ -185,11 +194,12 @@ const dataDetailsPdfReturn = (auth) => [
         absolutePosition: { x:20, y: 95 },
         table: {
             headerRows: 1,
-            widths: [60,'*',70,70],
+            widths: [60,'*',55,70,75],
             body: [
                 [
                     {text:'CÓDIGO', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
                     {text:'PRODUCTO', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
+                    {text:'UNIDAD', fontSize:9 ,fillColor: '#eeeeee', bold:true},
                     {text:'COSTO', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
                     {text:'CANTIDAD', fontSize:9 ,fillColor: '#eeeeee', bold:true}, 
                 ]
@@ -227,6 +237,7 @@ const returnDataDetailsClassified = async (params) => {
             { 
                 association: 'product', 
                 attributes: {exclude: ['id_category','id_unit','status','createdAt','updatedAt']}, 
+                include: [{ association: 'unit', attributes: ['siglas'] }],
             },
             {    
                 association: 'classified',
@@ -243,7 +254,7 @@ const returnDataDetailsClassified = async (params) => {
                 }, 
             }
         ],
-        group: [ 'DetailsClassified.id_product','product.id','cost']
+        group: [ 'DetailsClassified.id_product','product.id','product->unit.id','product->unit.siglas','cost']
     };
     return await DetailsClassified.findAll(optionsDb);
 }

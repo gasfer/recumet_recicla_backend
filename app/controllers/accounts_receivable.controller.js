@@ -5,6 +5,22 @@ const paginate = require('../helpers/paginate');
 const { whereDateForType } = require('../helpers/where_range');
 const { Op } = require('sequelize');
 const { validaOpenCajaSmall } = require('../middlewares/validators/caja_small');
+const { reverseOperationalMovements } = require('../services/caja-ledger.service');
+
+const receivablePaymentCashReferences = async (payment, account, transaction) => {
+    const references = [{ sourceType: 'RECEIVABLE_PAYMENT', sourceId: payment.id }];
+    const hasDedicatedPosting = await CjLedger.findOne({
+        where: { source_type: 'RECEIVABLE_PAYMENT', source_id: String(payment.id) },
+        attributes: ['id'], transaction,
+    });
+    if (!hasDedicatedPosting) {
+        const firstPayment = await AbonosAccountsReceivable.findOne({
+            where: { id_account_receivable: account.id }, attributes: ['id'], order: [['id', 'ASC']], transaction,
+        });
+        if (Number(firstPayment?.id) === Number(payment.id)) references.push({ sourceType: 'OUTPUT', sourceId: account.id_output });
+    }
+    return references;
+};
 
 
 const getAccountsReceivablePaginate = async (req = request, res = response) => {
@@ -192,10 +208,18 @@ const deleteAbonoAccountReceivable = async (req = request, res = response) => {
         accountsReceivable.monto_abonado = newMontoAbonado;
         accountsReceivable.monto_restante = Number(accountsReceivable.total) - newMontoAbonado;
         await accountsReceivable.save({transaction: t});
-        // //**ANULAR CAJA */
-        await DetailsCajaSmall.update({ status: false }, {
-            where: { description: `POR ABONO CREDITO #${accountsReceivable.cod} ABONO #${abonoAccountsReceivable.id}`},
-            transaction: t
+        const cashReferences = await receivablePaymentCashReferences(abonoAccountsReceivable, accountsReceivable, t);
+        const legacyCajaDetails = await DetailsCajaSmall.findAll({
+            where: { description: `POR ABONO CREDITO #${accountsReceivable.cod} ABONO #${abonoAccountsReceivable.id}`, status: true },
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        });
+        await reverseOperationalMovements({
+            references: cashReferences,
+            legacyMovementIds: legacyCajaDetails.map((movement) => movement.id),
+            userId: req.userAuth.id,
+            reason: req.body?.reason || 'Anulación de abono de cliente',
+            transaction: t,
         });
          /*Buscar si se hizo en pago multiple*/
          const abonosMultiple = await AbonosAccountsReceivableMultiple.findOne({where: {
@@ -239,9 +263,10 @@ const deleteAbonoAccountReceivable = async (req = request, res = response) => {
     } catch (error) {
         await t.rollback();
         console.log('ERROR DELETE ABONO: ' + error);
-        return res.status(500).json({
+        const status = error.statusCode || 500;
+        return res.status(status).json({
           ok: false,
-          errors: [{ msg: `Ocurrió un imprevisto interno | hable con soporte`}],
+          errors: [{ msg: (status < 500 ? error.message : `Ocurrió un imprevisto interno | hable con soporte`)}],
         });
     }
 }
@@ -264,9 +289,18 @@ const deleteAbonoMultipleAccountReceivable = async (req = request, res = respons
             accountsReceivable.monto_abonado = newMontoAbonado;
             accountsReceivable.monto_restante = Number(accountsReceivable.total) - newMontoAbonado;
             await accountsReceivable.save({transaction: t});
-            await DetailsCajaSmall.update({ status: false }, {
-                where: { description: `POR ABONO CREDITO #${accountsReceivable.cod} ABONO #${abono_old.id}`},
-                transaction: t
+            const cashReferences = await receivablePaymentCashReferences(abono_old, accountsReceivable, t);
+            const legacyCajaDetails = await DetailsCajaSmall.findAll({
+                where: { description: `POR ABONO CREDITO #${accountsReceivable.cod} ABONO #${abono_old.id}`, status: true },
+                transaction: t,
+                lock: t.LOCK.UPDATE,
+            });
+            await reverseOperationalMovements({
+                references: cashReferences,
+                legacyMovementIds: legacyCajaDetails.map((movement) => movement.id),
+                userId: req.userAuth.id,
+                reason: 'Anulación de pago múltiple de cliente',
+                transaction: t,
             });
             await History.create({
                 id_user: req.userAuth.id,
@@ -288,9 +322,10 @@ const deleteAbonoMultipleAccountReceivable = async (req = request, res = respons
     } catch (error) {
         await t.rollback();
         console.log('ERROR DELETE ABONO: ' + error);
-        return res.status(500).json({
+        const status = error.statusCode || 500;
+        return res.status(status).json({
           ok: false,
-          errors: [{ msg: `Ocurrió un imprevisto interno | hable con soporte`}],
+          errors: [{ msg: (status < 500 ? error.message : `Ocurrió un imprevisto interno | hable con soporte`)}],
         });
     }
 }
@@ -458,7 +493,7 @@ const payAbonoAccount = async (account,body,userAuthId,from_pay_multiple,t,idemp
             restante_credito: new_total_restante, id_user: userAuthId,status: true,type_payment,comments,account_input,id_bank,from_pay_multiple
         },{ transaction: t });
         await postOperationalMovement({ branchId: account.id_sucursal, userId: userAuthId, userRole, cashboxType: body.cashbox_type, direction: 'IN', amount: monto_abono,
-            paymentType: type_payment, bankId: id_bank, description: `ABONO CREDITO #${account.output.cod} ABONO #${abonosAccountsReceivable.id}`,
+            paymentType: type_payment, bankId: id_bank, cashboxAccountId: body.id_cashbox_account, description: `ABONO CREDITO #${account.output.cod} ABONO #${abonosAccountsReceivable.id}`,
             sourceType: 'RECEIVABLE_PAYMENT', sourceId: abonosAccountsReceivable.id, transaction: t, idempotencyKey });
         /* Ingreso historico */
         await History.create({
@@ -474,7 +509,7 @@ const payAbonoAccount = async (account,body,userAuthId,from_pay_multiple,t,idemp
 
         return {ok: true, abonosAccountsReceivable};
     } catch (error) {
-        return  {ok: false, msg: `Error inesperado en el abono`};
+        return { ok: false, msg: error.statusCode < 500 ? error.message : `Error inesperado en el abono`, statusCode: error.statusCode || 500 };
     }
 }
 

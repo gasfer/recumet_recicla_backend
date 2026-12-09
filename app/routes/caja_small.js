@@ -4,8 +4,8 @@ const { validarJWT } = require('../middlewares/validators/validar-jwt');
 const toUpperCaseConvert = require('../middlewares/touppercase-convert');
 const { openCajaSmall, closeCajaSmall, newDetailCajaSmall, getCajasSmall, getTotalDetailsCajasSmall, editMontoAperturaCajaSmall } = require('../controllers/caja_small.controller');
 const { getValidateOpen, getValidateClose, getValidateDetail } = require('../middlewares/validators/caja_small');
-const { printCaja, exportCajaExcel } = require('../controllers/reports/caja.controller');
-const { getCajaAccounts, saveCajaAccount, getExpenseCategories, getCajaPersonnel, createCajaPersonnel, getCajaPersonnelDetail, updateCajaPersonnel, deleteCajaPersonnel, getCajaExpenses, createCajaExpense, uploadExpenseAttachment, getExpenseAttachments, reverseCajaMovement } = require('../controllers/caja_small.controller');
+const { printCaja, exportCajaExcel, reportCashHistoryPdf, reportCashHistoryExcel } = require('../controllers/reports/caja.controller');
+const { getCajaAccounts, getCajaPaymentAccounts, saveCajaAccount, getExpenseCategories, getCajaPersonnel, createCajaPersonnel, getCajaPersonnelDetail, updateCajaPersonnel, deleteCajaPersonnel, getCajaExpenses, createCajaExpense, uploadExpenseAttachment, getExpenseAttachments, reverseCajaMovement } = require('../controllers/caja_small.controller');
 const { validarIsAdmin } = require('../middlewares/validators/validar-is-admin');
 const expressfileUpload = require('express-fileupload');
 
@@ -54,6 +54,8 @@ router.get('/print_caja/:id_caja_small', [
 ], printCaja);
 
 router.get('/export_excel/:id_caja_small', [validarJWT], exportCajaExcel);
+router.get('/report/history.pdf', [validarJWT], reportCashHistoryPdf);
+router.get('/report/history.xlsx', [validarJWT], reportCashHistoryExcel);
 
 /**
  * @swagger
@@ -70,6 +72,7 @@ router.get('/totales', [
 ], getTotalDetailsCajasSmall);
 
 router.get('/accounts', [validarJWT], getCajaAccounts);
+router.get('/payment-accounts', [validarJWT], getCajaPaymentAccounts);
 router.post('/accounts', [validarJWT, validarIsAdmin], saveCajaAccount);
 router.put('/accounts', [validarJWT, validarIsAdmin], saveCajaAccount);
 router.get('/expense-categories', [validarJWT], getExpenseCategories);

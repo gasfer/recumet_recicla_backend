@@ -105,7 +105,7 @@ test('encabezado compartido muestra la sucursal debajo del título y NIT/correo 
     assert.match(html, /grid-template-columns:minmax\(0,1fr\) minmax\(0,1\.15fr\) minmax\(0,\.8fr\)/);
     assert.match(html, /\.document-header \.brand-block\{display:flex;align-items:center;gap:0/);
     assert.match(html, /\.document-header \.heading\{text-align:center;justify-self:center\}/);
-    assert.match(html, /alt="RECUMET"/);
+    assert.match(html, /alt="RECUMET(?:, especialistas en reciclaje)?"/);
 });
 
 test('encabezado de comprobante usa CASA MATRIZ si no hay sucursal asociada', () => {

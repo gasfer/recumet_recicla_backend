@@ -22,6 +22,8 @@ module.exports = (sequelize, DataTypes) => {
       User.hasMany(models.TransferHistoricalDifferenceCompletion,{as: 'historicalTransferDifferenceCompletions', foreignKey:'id_user'});
       User.hasMany(models.Provider, { as: 'commercialProviders', foreignKey: 'id_commercial_user' });
       User.hasMany(models.ProviderCompany, { as: 'commercialProviderCompanies', foreignKey: 'id_commercial_user' });
+      User.hasMany(models.UserBankAccount, { as: 'bank_accounts', foreignKey: 'id_user' });
+      User.hasMany(models.UserSession, { as: 'sessions', foreignKey: 'id_user' });
     }
   }
   User.init({

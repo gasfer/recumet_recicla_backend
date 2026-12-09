@@ -5,6 +5,7 @@ const { generatePdfReports, generateExcelReports, generatePdfReportsKardexFisico
 const { generatePdfReportsTotalStock, generateExcelReportsTotalStock, generateExcelConsolidatedReportsTotalStock } = require('../controllers/reports/total-stock-recumet.controller');
 const { authorizeStockReconciliation } = require('../middlewares/authorize-stock-reconciliation');
 const { authorizeModulePermission } = require('../middlewares/authorize-module-permission');
+const { restrictReportBranches } = require('../middlewares/authorize-report-branch-scope');
 const { authorizeAdmin } = require('../middlewares/authorize-admin');
 const { createManualKardexMovement } = require('../controllers/manual-kardex-movement.controller');
 
@@ -14,7 +15,7 @@ const { getStockProviderOptions } = require('../controllers/stock-provider-optio
 router.get('/total-stock-recumet/providers', [validarJWT], getStockProviderOptions);
 const { exportPurchasesByBranch } = require('../controllers/reports/purchases-by-branch.controller');
 
-router.get('/total-stock-recumet/excel-purchases-by-branch', [validarJWT, authorizeModulePermission('KARDEX', 'reports')], exportPurchasesByBranch);
+router.get('/total-stock-recumet/excel-purchases-by-branch', [validarJWT, authorizeModulePermission('KARDEX', 'reports'), restrictReportBranches], exportPurchasesByBranch);
 
 
 /**
@@ -46,15 +47,20 @@ router.get('/total-stock-recumet', [
 
 router.get('/total-stock-recumet/pdf', [
     validarJWT,
+    authorizeModulePermission('REPORTE KARDEX', 'reports'),
+    restrictReportBranches,
 ], generatePdfReportsTotalStock);
 
 router.get('/total-stock-recumet/excel', [
     validarJWT,
+    authorizeModulePermission('REPORTE KARDEX', 'reports'),
+    restrictReportBranches,
 ], generateExcelReportsTotalStock);
 
 router.get('/total-stock-recumet/excel-consolidated', [
     validarJWT,
     authorizeModulePermission('KARDEX', 'reports'),
+    restrictReportBranches,
 ], generateExcelConsolidatedReportsTotalStock);
 
 /**
@@ -178,6 +184,8 @@ router.get('/fisico', [
  */
 router.get('/pdf', [
     validarJWT,
+    authorizeModulePermission('REPORTE KARDEX', 'reports'),
+    restrictReportBranches,
 ], generatePdfReports);
 
 /**
@@ -225,6 +233,8 @@ router.get('/pdf', [
  */
 router.get('/pdf/fisico', [
     validarJWT,
+    authorizeModulePermission('REPORTE KARDEX', 'reports'),
+    restrictReportBranches,
 ], generatePdfReportsKardexFisico);
 
 /**
@@ -239,6 +249,8 @@ router.get('/pdf/fisico', [
  */
 router.get('/pdf/existencia', [
     validarJWT,
+    authorizeModulePermission('REPORTE KARDEX', 'reports'),
+    restrictReportBranches,
 ], generatePdfReportsExistencia);
 
 /**
@@ -253,6 +265,8 @@ router.get('/pdf/existencia', [
  */
 router.get('/excel', [
     validarJWT,
+    authorizeModulePermission('REPORTE KARDEX', 'reports'),
+    restrictReportBranches,
 ], generateExcelReports);
 
 /**
@@ -267,6 +281,8 @@ router.get('/excel', [
  */
 router.get('/excel/fisico', [
     validarJWT,
+    authorizeModulePermission('REPORTE KARDEX', 'reports'),
+    restrictReportBranches,
 ], generateExcelReportsKardexFisico);
 
 /**
@@ -281,6 +297,8 @@ router.get('/excel/fisico', [
  */
 router.get('/excel/existencia', [
     validarJWT,
+    authorizeModulePermission('REPORTE KARDEX', 'reports'),
+    restrictReportBranches,
 ], generateExcelReportsExistencia);
 
 
