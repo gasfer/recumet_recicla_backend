@@ -88,18 +88,34 @@ const login = async (req, res = response) => {
                 if (existing && now.getTime() - new Date(existing.last_activity_at).getTime() > 15 * 60 * 1000) {
                     await existing.update({ is_active: false, ended_at: now, end_reason: 'INACTIVIDAD' }, { transaction });
                 } else if (existing) {
-                    await transaction.rollback();
-                    return res.status(409).json({ ok: false, errors: [{
-                        msg: `Este usuario ya tiene una sesi\u00f3n activa en ${existing.device_name || 'otro equipo'}${existing.id_sucursal ? ` (sucursal ${existing.id_sucursal})` : ''}. Cierra esa sesi\u00f3n o solicita a Administraci\u00f3n que la cierre antes de ingresar.`,
-                    }] });
+                    const sessionAction = String(req.body?.session_action || '').toLowerCase();
+                    if (!['resume', 'replace'].includes(sessionAction)) {
+                        await transaction.rollback();
+                        return res.status(409).json({ ok: false, session_conflict: true,
+                            active_session: { device_name: existing.device_name, id_sucursal: existing.id_sucursal, started_at: existing.started_at },
+                            errors: [{ msg: `Tienes una sesi\u00f3n activa en ${existing.device_name || 'otro equipo'}${existing.id_sucursal ? ` (sucursal ${existing.id_sucursal})` : ''}.` }],
+                        });
+                    }
+                    if (sessionAction === 'resume') {
+                        // Keep its original start time and Caja association, while rotating
+                        // the token id so the previous browser cannot keep using the session.
+                        sessionId = randomUUID();
+                        await existing.update({ session_id: sessionId, device_name: deviceLabel(req),
+                            user_agent: req.get('user-agent') || null, ip_address: req.ip || req.socket?.remoteAddress || null,
+                            last_activity_at: now, ended_at: null, end_reason: null }, { transaction });
+                    } else {
+                        await existing.update({ is_active: false, ended_at: now, end_reason: 'REEMPLAZADA POR NUEVO INGRESO' }, { transaction });
+                    }
                 }
-                sessionId = randomUUID();
-                await UserSession.create({
-                    id_user: user.id, session_id: sessionId, is_active: true,
-                    device_name: deviceLabel(req), user_agent: req.get('user-agent') || null,
-                    ip_address: req.ip || req.socket?.remoteAddress || null,
-                    started_at: now, last_activity_at: now,
-                }, { transaction });
+                if (!sessionId) {
+                    sessionId = randomUUID();
+                    await UserSession.create({
+                        id_user: user.id, session_id: sessionId, is_active: true,
+                        device_name: deviceLabel(req), user_agent: req.get('user-agent') || null,
+                        ip_address: req.ip || req.socket?.remoteAddress || null,
+                        started_at: now, last_activity_at: now,
+                    }, { transaction });
+                }
                 await transaction.commit();
             } catch (sessionError) {
                 if (!transaction.finished) await transaction.rollback();

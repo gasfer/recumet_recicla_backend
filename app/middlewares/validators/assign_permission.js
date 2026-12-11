@@ -5,6 +5,7 @@ const {
     PRODUCT_CATEGORY_TYPES,
     PRODUCT_ACCESS_MODULES,
 } = require('../../constants/product-category-access');
+const { ADMIN_PERMISSION_MODULES } = require('../../constants/admin-permission-modules');
 
 const validationSchema =  {
     permissions: {
@@ -37,7 +38,14 @@ const validationSchema =  {
     'permissions.*.module': {
         isEmpty: {
             negated: true, errorMessage: "El modulo es obligatorio en la lista",
-        }
+        },
+        isString: {
+            errorMessage: 'El código del módulo debe ser texto.',
+        },
+        isIn: {
+            options: [ADMIN_PERMISSION_MODULES],
+            errorMessage: 'El módulo indicado no existe en el catálogo de permisos.',
+        },
     },
     'permissions.*.view': {
         isBoolean: {

@@ -5,8 +5,8 @@ const { User, Bank, UserBankAccount, assignPermission, assignShift, assignSucurs
 const paginate = require('../helpers/paginate');
 const { Op } = require("sequelize");
 const { sendPermissionDenied } = require('../helpers/permission-denied');
+const { mapPermissionAssignmentError, getSafePermissionAssignmentLog } = require('../helpers/permission-assignment-error');
 const { ensureProviderRegistrationPermission } = require('../services/user-role-permissions.service');
-const { assertNoCajaOperatorAssignedToBranches, hasCajaOperatorAccess, isCashPermission } = require('../services/cashbox-operator-assignment.service');
 
 const rejectAdminTarget = async (res, idUser) => {
     const user = await User.findByPk(idUser);
@@ -215,17 +215,6 @@ const updateAssignPermissions = async (req = request, res = response) => {
             return result.error;
         }
         const targetUser = result.user;
-        const assignedBranches = await assignSucursales.findAll({
-            where: { id_user: targetUser.id, status: true }, attributes: ['id_sucursal'], transaction,
-        });
-        const willOperateCaja = targetUser.role === 'LIQUIDACION_CAJA' || permissions.some(isCashPermission);
-        await assertNoCajaOperatorAssignedToBranches({
-            userId: targetUser.id,
-            userRole: targetUser.role,
-            branchIds: assignedBranches.map(row => row.id_sucursal),
-            willOperateCaja,
-            transaction,
-        });
         for (const permission of permissions) {
             const values = {
                 view: permission.view,
@@ -259,10 +248,11 @@ const updateAssignPermissions = async (req = request, res = response) => {
         if (transaction && !transaction.finished) {
             await transaction.rollback();
         }
-        console.log(error);
-        return res.status(500).json({
+        const mappedError = mapPermissionAssignmentError(error);
+        console.error('Error al asignar permisos:', getSafePermissionAssignmentLog(error));
+        return res.status(mappedError.status).json({
           ok: false,
-          errors: [{ msg: `Ocurrió un imprevisto interno | hable con soporte`}],
+          errors: [{ msg: mappedError.message, ...(mappedError.code ? { code: mappedError.code } : {}) }],
         });
     }
 }
@@ -304,18 +294,6 @@ const updateAssignSucursales = async (req = request, res = response) => {
         if (result.error) return result.error;
         transaction = await sequelize.transaction();
         const targetUser = result.user;
-        const existing = await assignSucursales.findAll({ where: { id_user: targetUser.id }, transaction });
-        const nextStatus = new Map(existing.map(row => [Number(row.id_sucursal), row.status === true]));
-        for (const sucursal of sucursales) nextStatus.set(Number(sucursal.id_sucursal), sucursal.status === true);
-        const nextBranchIds = [...nextStatus.entries()].filter(([, active]) => active).map(([id]) => id);
-        const willOperateCaja = await hasCajaOperatorAccess(targetUser, transaction);
-        await assertNoCajaOperatorAssignedToBranches({
-            userId: targetUser.id,
-            userRole: targetUser.role,
-            branchIds: nextBranchIds,
-            willOperateCaja,
-            transaction,
-        });
         for (const sucursal of sucursales) {
             const assign_sucursal = await assignSucursales.update({
                 status: sucursal.status       

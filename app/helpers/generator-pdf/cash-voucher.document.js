@@ -7,6 +7,7 @@ const movementObservation = item => item.account_payment || item.account?.name |
 const movementDate = item => item.date ? moment(item.date).format('DD/MM/YYYY HH:mm') : item.createdAt ? moment(item.createdAt).format('DD/MM/YYYY HH:mm') : '-';
 
 const movementSection = (title, items = [], accounts = [], decimal = 2) => {
+    if (!items.length) return null;
     const unmatched = items.some(item => !accounts.some(account => Number(account.id_cuenta) === movementAccountId(item)));
     const columns = [
         { label: 'FECHA', width: 12 },
@@ -35,8 +36,54 @@ const movementSection = (title, items = [], accounts = [], decimal = 2) => {
         ...accounts.map(account => money(sums.get(Number(account.id_cuenta)) || 0, decimal)),
         ...(unmatched ? [money(unmatchedTotal, decimal)] : []),
     ] });
-    else rows.push(['-', '-', 'Sin registros', '-', '-', ...accounts.map(() => '-'), ...(unmatched ? ['-'] : [])]);
     return { title, columns, rows };
+};
+
+const categorySummarySection = (totals = [], accounts = [], closeDetails = [], decimal = 2) => {
+    const columns = [
+        { label: 'CONCEPTO', width: 45 },
+        { label: 'MONEDA', width: 8 },
+        { label: 'EFECTIVO', width: 18, align: 'right' },
+        { label: 'BANCO / TRANSFERENCIAS', width: 29, align: 'right' },
+    ];
+    const rows = [];
+    const addCategory = (label, currency, cash, bank, total = false) => rows.push({ kind: total ? 'total' : 'normal', cells: [
+        label, currency, money(cash, decimal), money(bank, decimal),
+    ] });
+    for (const currency of totals) {
+        addCategory('Saldo inicial', currency.currency, currency.monto_apertura, currency.apertura_transferencia);
+        addCategory('Ingresos de efectivo', currency.currency,
+            currency.total_ingresos - currency.total_ingresos_transferencia - currency.total_ventas_efectivo,
+            currency.total_ingresos_transferencia - currency.total_ventas_transferencia);
+        addCategory('Ingresos por ventas', currency.currency, currency.total_ventas_efectivo, currency.total_ventas_transferencia);
+        addCategory('Salidas por compras / gastos', currency.currency, currency.total_compras_efectivo, currency.total_compras_transferencia);
+        addCategory('Salidas por pagos del día', currency.currency, currency.total_pagos_dia, currency.total_pagos_dia_transferencia);
+        addCategory('Salidas por pagos atrasados', currency.currency, currency.total_pagos_atrasados, currency.total_pagos_atrasados_transferencia);
+        let countedCash = 0, countedBank = 0;
+        for (const account of accounts.filter(item => String(item.currency).toUpperCase() === currency.currency)) {
+            const close = closeDetails.find(item => Number(item.id_cuenta) === Number(account.id_cuenta));
+            const counted = Number(close?.counted_amount ?? account.expected_amount ?? 0);
+            if (account.type === 'CASH') countedCash += counted;
+            else countedBank += counted;
+        }
+        addCategory('TOTAL SALDO CIERRE CAJA', currency.currency, countedCash, countedBank, true);
+    }
+    return { title: 'RESUMEN DEL CIERRE POR EFECTIVO Y BANCO', columns, rows };
+};
+
+const categorizedMovementSections = (incomeRows, expenseRows, accounts, decimal) => {
+    const groups = [
+        { key: 'CASH_INCOME', title: 'INGRESOS DE EFECTIVO' },
+        { key: 'SALES', title: 'INGRESOS POR VENTAS' },
+        { key: 'PURCHASES', title: 'SALIDAS DE EFECTIVO POR COMPRAS (GASTOS)' },
+        { key: 'PAYMENT_TODAY', title: 'SALIDAS DE EFECTIVO POR PAGOS DEL DÍA' },
+        { key: 'PAYMENT_OVERDUE', title: 'SALIDAS DE EFECTIVO POR PAGOS ATRASADOS' },
+        { key: 'OTHER_EXPENSES', title: 'OTROS EGRESOS / GASTOS' },
+    ];
+    return groups.map(group => {
+        const items = [...incomeRows, ...expenseRows].filter(item => item.report_category === group.key);
+        return items.length ? movementSection(group.title, items, accounts, decimal) : null;
+    }).filter(Boolean);
 };
 
 const buildCashVoucher = (caja_small, total_movements, decimal) => {
@@ -45,6 +92,10 @@ const buildCashVoucher = (caja_small, total_movements, decimal) => {
     const expenseRows = total_movements.gastos || [];
     const closeDetails = total_movements.closeDetails || [];
     const hasClosing = Boolean(caja_small.date_cierre || closeDetails.length);
+    const bankAccounts = accounts.filter(account => account.type !== 'CASH');
+    const bankReference = bankAccounts.length
+        ? bankAccounts.map(account => [account.bank_name || account.name, account.account_reference ? `N.° ${account.account_reference}` : null].filter(Boolean).join(' — ')).join('; ')
+        : 'Sin cuenta bancaria asignada';
     const currencyTotals = new Map();
     for (const account of accounts) {
         const total = currencyTotals.get(account.currency) || { currency: account.currency, expected: 0, counted: 0, difference: 0 };
@@ -70,32 +121,26 @@ const buildCashVoucher = (caja_small, total_movements, decimal) => {
             `${total.difference < 0 ? 'FALTANTE' : total.difference > 0 ? 'SOBRANTE' : 'CUADRADO'} ${money(Math.abs(total.difference), decimal)}`,
         ] });
     }
-    const legacyCurrencyRows = (total_movements.amounts_by_currency || []).flatMap(total => {
-        const currencyCloseDetails = closeDetails
-            .filter(item => String(item.currency || item.account?.currency || 'BOB').toUpperCase() === total.currency);
-        const counted = currencyCloseDetails.reduce((sum, item) => sum + Number(item.counted_amount || 0), 0);
-        return [
-            ['Apertura efectivo', total.currency, money(total.monto_apertura, decimal)],
-            ['Apertura banco / transferencia', total.currency, money(total.apertura_transferencia, decimal)],
-            ['Saldo esperado efectivo', total.currency, money(total.monto_apertura_mas_saldo, decimal)],
-            ['Saldo esperado banco / transferencia', total.currency, money(total.total_transferencia, decimal)],
-            ['Saldo contado al cierre', total.currency, currencyCloseDetails.length ? money(counted, decimal) : (total.currency === 'BOB' && caja_small.monto_cierre != null ? money(caja_small.monto_cierre, decimal) : caja_small.monto_cierre == null ? 'Caja abierta / sin arqueo' : 'Sin conteo para esta moneda')],
-        ];
-    });
+    const arqueoRows = [...currencyTotals.values()].map(total => [
+        total.currency, money(total.expected, decimal), money(total.counted, decimal),
+        `${total.difference < 0 ? 'FALTANTE' : total.difference > 0 ? 'SOBRANTE' : 'CUADRADO'} ${money(Math.abs(total.difference), decimal)}`,
+    ]);
+    if (!arqueoRows.length) {
+        const expected = Number(total_movements.monto_apertura_mas_saldo ?? caja_small.monto_apertura ?? 0);
+        const counted = caja_small.monto_cierre == null ? null : Number(caja_small.monto_cierre);
+        const difference = counted == null ? null : counted - expected;
+        arqueoRows.push([
+            'BOB', money(expected, decimal), counted == null ? 'Sin conteo' : money(counted, decimal),
+            difference == null ? 'Pendiente' : `${difference < 0 ? 'FALTANTE' : difference > 0 ? 'SOBRANTE' : 'CUADRADO'} ${money(Math.abs(difference), decimal)}`,
+        ]);
+    }
     const sections = [
         ...(accounts.length ? [{ title: 'CUADRE GENERAL POR CUENTA', columns: [
             { label: 'CUENTA / MONEDA' }, { label: 'SALDO INICIAL', align: 'right' }, { label: 'INGRESOS', align: 'right' },
             { label: 'EGRESOS / GASTOS', align: 'right' }, { label: 'SALDO ESPERADO', align: 'right' },
             { label: 'SALDO CONTADO', align: 'right' }, { label: 'FALTANTE / SOBRANTE', align: 'right' },
         ], rows: summaryRows }] : []),
-        ...(!accounts.length ? [{ title: 'RESUMEN DE CAJA', columns: [
-            { label: 'CONCEPTO' }, { label: 'MONEDA' }, { label: 'MONTO', align: 'right' },
-        ], rows: legacyCurrencyRows.length ? legacyCurrencyRows : [
-            ['Saldo esperado', 'BOB', money(total_movements.monto_apertura_mas_saldo, decimal)],
-            ['Saldo contado al cierre', 'BOB', caja_small.monto_cierre == null ? 'Caja abierta / sin arqueo' : money(caja_small.monto_cierre, decimal)],
-        ] }] : []),
-        movementSection('INGRESOS', incomeRows, accounts, decimal),
-        movementSection('EGRESOS Y GASTOS', expenseRows, accounts, decimal),
+        ...categorizedMovementSections(incomeRows, expenseRows, accounts, decimal),
         ...((total_movements.expenseDocuments || []).length ? [{ title: 'DETALLE DOCUMENTAL DE GASTOS', columns: [
             { label: 'FECHA' }, { label: 'CONCEPTO / PROVEEDOR' }, { label: 'COMPROBANTE' },
             { label: 'CATEGORÍA' }, { label: 'CUENTA / MONEDA' }, { label: 'IMPORTE', align: 'right' },
@@ -104,13 +149,10 @@ const buildCashVoucher = (caja_small, total_movements, decimal) => {
             [expense.receipt_type, expense.receipt_number].filter(Boolean).join(' ') || '-', expense.category?.name || '-',
             `${expense.account?.name || '-'} (${expense.currency || 'BOB'})`, money(expense.amount, decimal),
         ]) }] : []),
-        ...(hasClosing ? [{ title: 'RESULTADO DEL ARQUEO', columns: [
+        { title: 'RESULTADO DEL ARQUEO', columns: [
             { label: 'MONEDA' }, { label: 'ESPERADO', align: 'right' }, { label: 'CONTADO', align: 'right' },
             { label: 'FALTANTE / SOBRANTE', align: 'right' },
-        ], rows: [...currencyTotals.values()].map(total => [
-            total.currency, money(total.expected, decimal), money(total.counted, decimal),
-            `${total.difference < 0 ? 'FALTANTE' : total.difference > 0 ? 'SOBRANTE' : 'CUADRADO'} ${money(Math.abs(total.difference), decimal)}`,
-        ]) }] : []),
+        ], rows: arqueoRows },
     ];
     return {
         title: `CIERRE DIARIO DE CAJA ${caja_small.cashbox_type || 'CHICA'}`,
@@ -126,6 +168,7 @@ const buildCashVoucher = (caja_small, total_movements, decimal) => {
             field('Estado', hasClosing ? 'CERRADA / ARQUEO CONFIRMADO' : 'ABIERTA'),
             field('Fecha y hora de apertura', moment(caja_small.date_apertura).format('DD/MM/YYYY HH:mm:ss')),
             field('Fecha y hora de cierre', caja_small.date_cierre ? moment(caja_small.date_cierre).format('DD/MM/YYYY HH:mm:ss') : 'Caja abierta'),
+            field('Banco / N.° de cuenta', bankReference),
         ] }],
         sections,
         observations: total_movements.closeObservations || '',
@@ -133,4 +176,4 @@ const buildCashVoucher = (caja_small, total_movements, decimal) => {
     };
 };
 
-module.exports = { buildCashVoucher, movementSection };
+module.exports = { buildCashVoucher, movementSection, categorizedMovementSections };

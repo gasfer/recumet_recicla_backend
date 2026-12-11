@@ -25,14 +25,14 @@ const canAccessBranch = (user, branchId) => ['ADMINISTRADOR', 'DESARROLLADOR'].i
 const canAccessCashbox = (user, cashboxType) => {
     if (user?.role === 'ADMINISTRADOR') return true;
     if (cashboxType === 'MAYOR') return false;
-    if (user?.role === 'LIQUIDACION_CAJA') return true;
     return (user?.assign_permission || []).some(permission => {
         const module = String(permission?.module || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z]/g, '');
         return ['CAJA', 'CAJACHICA'].includes(module) && permission.status !== false && Boolean(permission.view || permission.create || permission.reports);
     });
 };
 const canAccessSession = (user, session) => Boolean(session)
-    && (Number(user?.id) === Number(session.id_user) || ['ADMINISTRADOR', 'DESARROLLADOR'].includes(user?.role));
+    && canAccessBranch(user, session.id_sucursal)
+    && canAccessCashbox(user, session.cashbox_type || 'CHICA');
 
 
 const printCaja = async (req = request, res = response) =>{
@@ -326,13 +326,14 @@ async function getExpenseDocuments(sessionId) {
 }
 
 async function getAccountSummary(sessionId) {
-    const openings = await CjSessionBalance.findAll({ where: { id_caja_small: sessionId }, include: [{ association: 'account' }], order: [['id', 'ASC']] });
+    const openings = await CjSessionBalance.findAll({ where: { id_caja_small: sessionId }, include: [{ association: 'account', include: [{ association: 'bank', attributes: ['name'], required: false }] }], order: [['id', 'ASC']] });
     const ledger = await CjLedger.findAll({ where: { id_caja_small: sessionId }, attributes: ['id_cuenta', 'direction', 'amount'] });
     return openings.map(opening => {
         const entries = ledger.filter(row => row.id_cuenta === opening.id_cuenta);
         const inflows = entries.filter(row => row.direction === 'IN').reduce((sum, row) => sum + Number(row.amount), 0);
         const outflows = entries.filter(row => row.direction === 'OUT').reduce((sum, row) => sum + Number(row.amount), 0);
         return { id_cuenta: opening.id_cuenta, name: opening.account?.name || `Cuenta ${opening.id_cuenta}`, type: opening.account?.type || 'BANK', currency: opening.currency,
+            bank_name: opening.account?.bank?.name || null, account_reference: opening.account?.account_reference || null,
             opening_amount: Number(opening.opening_amount), inflows, outflows, expected_amount: Number(opening.opening_amount) + inflows - outflows };
     });
 }

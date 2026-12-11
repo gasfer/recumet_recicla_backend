@@ -5,7 +5,7 @@ const toUpperCaseConvert = require('../middlewares/touppercase-convert');
 const { openCajaSmall, closeCajaSmall, newDetailCajaSmall, getCajasSmall, getTotalDetailsCajasSmall, editMontoAperturaCajaSmall } = require('../controllers/caja_small.controller');
 const { getValidateOpen, getValidateClose, getValidateDetail } = require('../middlewares/validators/caja_small');
 const { printCaja, exportCajaExcel, reportCashHistoryPdf, reportCashHistoryExcel } = require('../controllers/reports/caja.controller');
-const { getCajaAccounts, getCajaPaymentAccounts, saveCajaAccount, getExpenseCategories, getCajaPersonnel, createCajaPersonnel, getCajaPersonnelDetail, updateCajaPersonnel, deleteCajaPersonnel, getCajaExpenses, createCajaExpense, uploadExpenseAttachment, getExpenseAttachments, reverseCajaMovement } = require('../controllers/caja_small.controller');
+const { getCajaAccounts, getCajaPaymentAccounts, saveCajaAccount, getExpenseCategories, getCajaEquipment, createCajaEquipment, getCajaPersonnel, createCajaPersonnel, getCajaPersonnelDetail, updateCajaPersonnel, deleteCajaPersonnel, getCajaExpenses, createCajaExpense, uploadExpenseAttachment, getExpenseAttachments, reverseCajaMovement } = require('../controllers/caja_small.controller');
 const { validarIsAdmin } = require('../middlewares/validators/validar-is-admin');
 const expressfileUpload = require('express-fileupload');
 
@@ -76,6 +76,8 @@ router.get('/payment-accounts', [validarJWT], getCajaPaymentAccounts);
 router.post('/accounts', [validarJWT, validarIsAdmin], saveCajaAccount);
 router.put('/accounts', [validarJWT, validarIsAdmin], saveCajaAccount);
 router.get('/expense-categories', [validarJWT], getExpenseCategories);
+router.get('/equipment', [validarJWT], getCajaEquipment);
+router.post('/equipment', [validarJWT, toUpperCaseConvert], createCajaEquipment);
 router.get('/personnel', [validarJWT], getCajaPersonnel);
 router.post('/personnel', [validarJWT, toUpperCaseConvert], createCajaPersonnel);
 router.get('/personnel/:id_personal', [validarJWT], getCajaPersonnelDetail);

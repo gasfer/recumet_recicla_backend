@@ -41,7 +41,10 @@ function mergeCloseAccountSummary(accountSummary = [], closeDetails = []) {
       summaries.set(id, {
         id_cuenta: id,
         name: detail.account?.name || `Cuenta ${id}`,
+        type: detail.account?.type || 'BANK',
         currency: detail.currency || detail.account?.currency || 'SIN MONEDA',
+        bank_name: detail.account?.bank?.name || null,
+        account_reference: detail.account?.account_reference || null,
         opening_amount: null,
         inflows: null,
         outflows: null,
