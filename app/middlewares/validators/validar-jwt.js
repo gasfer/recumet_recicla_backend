@@ -26,7 +26,7 @@ const validarJWT = async (req, res = response, next) => {
         const { id, sid } = jwt.verify(token, process.env.JWT_SECRET);
         const user = await User.findByPk(id, {
             include: [
-                { association: 'assign_permission', required: false, attributes: { exclude: ['createdAt', 'updatedAt', 'id_user', 'status'] } },
+                { association: 'assign_permission', required: false, attributes: { exclude: ['createdAt', 'updatedAt', 'id_user'] } },
                 { association: 'assign_shift', required: false, attributes: { exclude: ['createdAt', 'updatedAt', 'id_user'] } },
                 { association: 'assign_sucursales', required: false, where: { status: true }, attributes: { exclude: ['createdAt', 'updatedAt', 'id_user', 'status'] } }
             ]

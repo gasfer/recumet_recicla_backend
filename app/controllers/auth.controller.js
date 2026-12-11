@@ -34,7 +34,7 @@ const login = async (req, res = response) => {
             where:{ email },
             attributes: {exclude: ['updatedAt','createdAt']},
             include: [
-                { association: 'assign_permission', required:false, attributes:{ exclude: ['createdAt','updatedAt','id_user','status']}},
+                { association: 'assign_permission', required:false, attributes:{ exclude: ['createdAt','updatedAt','id_user']}},
                 { association: 'assign_shift',required:false, attributes: { exclude: ['createdAt','updatedAt','id_user']}},
                 { association: 'assign_sucursales',required:false, where: { status: true}, attributes: { exclude: ['createdAt','updatedAt','id_user','status']}}
             ]
@@ -153,7 +153,7 @@ const renewToken = async (req , res = response) => {
         const sessionId = req.sessionId || null;
         const token = await generarJWT(id, sessionId);
         const user = await User.findByPk(id, { include: [
-            { association: 'assign_permission', required:false, attributes:{ exclude: ['createdAt','updatedAt','id_user','status']}},
+            { association: 'assign_permission', required:false, attributes:{ exclude: ['createdAt','updatedAt','id_user']}},
             { association: 'assign_shift', required:false, attributes: { exclude: ['createdAt','updatedAt','id_user','status']}},
             { association: 'assign_sucursales', required:false, where: { status: true}, attributes: { exclude: ['createdAt','updatedAt','id_user','status']}}
         ]});
