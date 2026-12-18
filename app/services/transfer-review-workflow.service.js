@@ -371,7 +371,7 @@ const getReviewReport = async ({ page = 1, limit = 50, status, idSucursal, produ
   };
 };
 
-const assignReview = async ({ noteId, assignedUserId, observation, actorUserId }) => sequelize.transaction(async (transaction) => {
+const assignReview = async ({ noteId, assignedUserId, observation, actorUserId }) => {
   const normalizedObservation = String(observation || '').trim();
   if (normalizedObservation.length < 5) {
     throw Object.assign(new Error('La observación de la derivación debe tener al menos 5 caracteres.'), { statusCode: 422 });
@@ -379,36 +379,38 @@ const assignReview = async ({ noteId, assignedUserId, observation, actorUserId }
   if (normalizedObservation.length > 500) {
     throw Object.assign(new Error('La observación de la derivación no puede superar 500 caracteres.'), { statusCode: 422 });
   }
-  const [note, assignedUser] = await Promise.all([
-    TransferReviewNote.findByPk(noteId, { transaction, lock: transaction.LOCK.UPDATE }),
-    User.findOne({ where: { id: assignedUserId, status: true }, transaction }),
-  ]);
-  if (!note) throw Object.assign(new Error('Nota de revisión no encontrada.'), { statusCode: 404 });
-  if (!assignedUser) throw Object.assign(new Error('Responsable no encontrado o inactivo.'), { statusCode: 422 });
-  note.id_assigned_user = assignedUser.id;
-  note.assigned_at = new Date();
-  await note.save({ transaction });
-  const event = await createEvent(
-    note.id,
-    actorUserId,
-    'ASIGNADA',
-    `Revisión asignada a ${assignedUser.full_names}. Observación: ${normalizedObservation}`,
-    {
-      assigned_user_id: assignedUser.id,
-      assignment_observation: normalizedObservation,
-    },
-    transaction,
-  );
-  await notificationService.notifyTransferReviewStakeholders({
-    note,
-    assignedUserId: assignedUser.id,
-    title: `Revisión ${note.registry_number} asignada`,
-    message: `La revisión fue asignada a ${assignedUser.full_names}. ${normalizedObservation}`,
-    type: 'TRANSFER_REVIEW_ASSIGNED',
-    eventKey: `review-assigned:${event.id}`,
-  }, transaction, actorUserId);
-  return note;
-});
+  return sequelize.transaction(async (transaction) => {
+    const [note, assignedUser] = await Promise.all([
+      TransferReviewNote.findByPk(noteId, { transaction, lock: transaction.LOCK.UPDATE }),
+      User.findOne({ where: { id: assignedUserId, status: true }, transaction }),
+    ]);
+    if (!note) throw Object.assign(new Error('Nota de revisión no encontrada.'), { statusCode: 404 });
+    if (!assignedUser) throw Object.assign(new Error('Responsable no encontrado o inactivo.'), { statusCode: 422 });
+    note.id_assigned_user = assignedUser.id;
+    note.assigned_at = new Date();
+    await note.save({ transaction });
+    const event = await createEvent(
+      note.id,
+      actorUserId,
+      'ASIGNADA',
+      `Revisión asignada a ${assignedUser.full_names}. Observación: ${normalizedObservation}`,
+      {
+        assigned_user_id: assignedUser.id,
+        assignment_observation: normalizedObservation,
+      },
+      transaction,
+    );
+    await notificationService.notifyTransferReviewStakeholders({
+      note,
+      assignedUserId: assignedUser.id,
+      title: `Revisión ${note.registry_number} asignada`,
+      message: `La revisión fue asignada a ${assignedUser.full_names}. ${normalizedObservation}`,
+      type: 'TRANSFER_REVIEW_ASSIGNED',
+      eventKey: `review-assigned:${event.id}`,
+    }, transaction, actorUserId);
+    return note;
+  });
+};
 
 const addComment = async ({ noteId, description, actorUserId }) => sequelize.transaction(async (transaction) => {
   const note = await TransferReviewNote.findByPk(noteId, { transaction });

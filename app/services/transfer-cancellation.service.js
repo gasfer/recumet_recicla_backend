@@ -19,6 +19,7 @@ const cancelPendingTransfer = async ({ transferId, actorUserId, transaction }) =
     transaction,
     lock: { level: transaction.LOCK?.UPDATE || 'UPDATE', of: Transfers },
   });
+  if (transfer?.weighing) throw cancellationError('La carga ya llegó a destino. Complete o descarte el pesaje antes de anular.');
   if (!transfer) {
     const alreadyCancelled = await Transfers.findOne({ where: { id: transferId, status: 'ANULADO' }, transaction });
     if (alreadyCancelled) return { transfer: alreadyCancelled, idempotent: true };
@@ -81,6 +82,7 @@ const cancelReceivedTransfer = async ({ transferId, actorUserId, reason, transac
   await receptionCancellation.closeReconciliationTrace({ transferId: transfer.id, actorUserId, reason: normalizedReason, transaction });
 
   const receivedSucursalId = transfer.id_sucursal_received;
+  transfer.weighing = null;
   transfer.status = 'PENDING';
   transfer.id_user_received = null;
   transfer.id_storage_received = null;

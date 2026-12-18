@@ -1,6 +1,6 @@
 const { response, request } = require('express');
 const { randomUUID } = require('crypto');
-const { Transfers, sequelize , DetailsTransfers, Stock, History, Product, Category, kardexMovements } = require('../database/config');
+const { Transfers, Storage, sequelize , DetailsTransfers, Stock, History, Product, Category, kardexMovements } = require('../database/config');
 const paginate = require('../helpers/paginate');
 const { Op } = require('sequelize');
 const { whereDateForType } = require('../helpers/where_range');
@@ -9,12 +9,12 @@ const notificationService = require('../services/notification.service');
 const { verifyLocationsIntegrity, getStockKardexIntegrity, verifyLocationsIntegrityPreserved } = require('../services/stock-kardex-integrity.service');
 const { buildReceivedDetails } = require('../helpers/transfer-reception');
 const {
-    applyPhysicallyReceivedReceipt,
+    applyAcceptedReceipt,
     applyBlockedShortageReceipt,
     applyBlockedExcessReceipt,
 } = require('../services/transfer-reception-inventory.service');
 const { createTransferReviewNote } = require('../services/transfer-review-note.service');
-const { evaluateReceiptTolerance, TOLERANCE_DECISIONS } = require('../services/transfer-reception-tolerance.service');
+const { resolveRule, loadRules, evaluateReceiptDetails } = require('../services/transfer-reception-tolerance.service');
 const { ACCOUNTING_STATUSES, isAcceptedToleranceDecision } = require('../constants/transfer-reception-accounting');
 const { deriveReceptionStatus } = require('../services/transfer-review-workflow.service');
 const { REVIEW_STATUSES } = require('../constants/transfer-review');
@@ -35,6 +35,11 @@ const {
 } = require('../services/open-reception-review-query.service');
 
 const valuedKardex = new ValuedKardexService();
+
+const receiptProduct = {
+    association: 'product', attributes: ['id', 'cod', 'name', 'description', 'id_category', 'id_unit'],
+    include: [{ association: 'unit', attributes: ['name', 'siglas'] }, { association: 'category', attributes: ['name'] }],
+};
 
 const getTransferFindOne = async (req = request, res = response) => {
     try {
@@ -57,18 +62,19 @@ const getTransferFindOne = async (req = request, res = response) => {
                         { association: 'approvedUser', attributes: ['id', 'full_names'] },
                     ] },
                 ] },
-                {association: 'detailsTransfers', include: [
-                        { association: 'product',  attributes: [
-                                [sequelize.literal(`CONCAT("detailsTransfers->product"."cod",' - ' ,"detailsTransfers->product"."name")`), 'name'],
-                                'description',
-                                'cod'
-                            ],
-                        },
-                    ]
-                },
+                {association: 'detailsTransfers', include: [receiptProduct] },
             ]
         };
-        let transfer = await Transfers.findByPk(id_transfer, optionsDb); 
+        const transfer = await Transfers.findByPk(id_transfer, optionsDb);
+        if (transfer?.status === 'PENDING') {
+            const rules = await loadRules(sequelize);
+            for (const detail of transfer.detailsTransfers) {
+                detail.setDataValue('receipt_rule', resolveRule(detail.product, rules));
+            }
+        }
+        for (const detail of transfer?.detailsTransfers || []) {
+            detail.product.name = detail.product.cod + ' - ' + detail.product.name;
+        }
         return res.status(200).json({
             ok: true,
             transfer
@@ -88,14 +94,19 @@ const getTransfersPaginate = async (req = request, res = response) => {
                 id_sucursal_send, id_storage_send, id_sucursal_received, 
                 id_storage_received, id_user_send,id_user_received, reconciliation_status, inconclusive, orderNew} = req.query;
 
-        const applyDateFilter = shouldApplyTransferDateFilter({ inconclusive, filterBy, date1, date2 });
+        const applyDateFilter = shouldApplyTransferDateFilter({
+            inconclusive: req.query.weighingOnly === 'true' || inconclusive, filterBy, date1, date2
+        });
         const whereDate = applyDateFilter
             ? whereDateForType(filterBy,date1, date2, '"Transfers"."date_send"')
             : null;
         const whereDateSum = applyDateFilter
             ? whereDateForType(filterBy,date1, date2, '"transfers"."date_send"')
             : null;
+        const weighingOnly = req.query.weighingOnly;
         const baseConditions = [
+            ...(status === 'PENDING' && ['true','false'].includes(weighingOnly)
+                ? [{ weighing: { [weighingOnly === 'true' ? Op.not : Op.is]: null } }] : []),
             id_sucursal_send     ? { id_sucursal_send } : {},
             id_storage_send      ? { id_storage_send  } : {},
             id_sucursal_received ? { id_sucursal_received  } : {},
@@ -336,7 +347,7 @@ const receivedTransfer = async (req = request, res = response ) => {
         const { id_transfer, id_storage_received, observations_received, details, id_merma_product, received_responsible } = req.body;
         const transfer_received = await Transfers.findOne({
             where: { id:id_transfer, status:'PENDING' },
-            include: [{association: 'detailsTransfers', include: [{ association: 'product', attributes: ['id', 'cod', 'name'] }]}], transaction: t,
+            include: [{association: 'detailsTransfers', include: [receiptProduct] }], transaction: t,
             lock: { level: t.LOCK?.UPDATE || true, of: Transfers },
         });
         if (!transfer_received) {
@@ -346,6 +357,28 @@ const receivedTransfer = async (req = request, res = response ) => {
                 errors: [{ msg: 'El traslado ya fue recibido, cambió de estado o no existe.' }],
             });
         }
+        const { action, version } = req.body;
+        const prior = transfer_received.weighing;
+        const reject = async (status, msg) => {
+            await t.rollback();
+            return res.status(status).json({ ok: false, errors: [{ msg }] });
+        };
+        const destination = transfer_received.id_sucursal_received;
+        if (!['ADMINISTRADOR', 'DESARROLLADOR'].includes(req.userAuth.role) &&
+            !req.userAuth.assign_sucursales?.some(a => a.status !== false && Number(a.id_sucursal) === Number(destination))) {
+            return reject(403, 'No tiene acceso a la sucursal de destino.');
+        }
+        if (!['ARRIVE', 'DRAFT', 'CONFIRM', 'DISCARD'].includes(action) ||
+            (prior ? action === 'ARRIVE' || prior.version !== version : action !== 'ARRIVE')) {
+            return reject(409, 'La recepción cambió. Vuelva a abrirla para continuar.');
+        }
+        if (action === 'DISCARD' && prior.actor !== req.userAuth.id && req.userAuth.role !== 'ADMINISTRADOR') {
+            return reject(403, 'Solo quien registró la llegada o un administrador puede descartarla.');
+        }
+        if (!await Storage.findOne({ where: { id: id_storage_received, id_sucursal: destination, status: true }, transaction: t })) {
+            return reject(422, 'Seleccione un almacén activo de la sucursal de destino.');
+        }
+        if (new Date(transfer_received.date_send) > new Date()) return reject(422, 'El envío tiene fecha futura.');
         const receiptDetailsResult = buildReceivedDetails(details, transfer_received.detailsTransfers);
         if (receiptDetailsResult.errors) {
             await t.rollback();
@@ -354,15 +387,42 @@ const receivedTransfer = async (req = request, res = response ) => {
                 errors: receiptDetailsResult.errors.map((msg) => ({ msg })),
             });
         }
-        const evaluatedDetails = receiptDetailsResult.receivedDetails.map((item) => ({
-            ...item,
-            tolerance: evaluateReceiptTolerance(item.detail.quantity, item.quantityReceived),
-        }));
-        const shortageDetails = evaluatedDetails
-            .filter(({ detail, quantityReceived }) => exactCompare(detail.quantity, quantityReceived) > 0)
-            .map(({ detail, quantityReceived }) => ({ detail, quantityReceived }));
+        const rules = await loadRules(sequelize, t);
+        if (!details?.length) return reject(422, 'El traslado no contiene productos.');
+        const rows = new Map(details.map(row => [Number(row.id_detail), row]));
+        const evaluatedDetails = evaluateReceiptDetails(receiptDetailsResult.receivedDetails, rules);
+        for (const item of evaluatedDetails) {
+            item.confirmed = rows.get(Number(item.detail.id)).confirmed === true;
+            if (action === 'ARRIVE' && exactCompare(item.detail.quantity, item.quantityReceived) !== 0)
+                return reject(422, 'La llegada debe conservar el peso enviado.');
+            if (action === 'CONFIRM' && (!item.confirmed || (item.rule.discrete && !Number.isInteger(Number(item.quantityReceived)))))
+                return reject(422, 'Verifique cada pesaje y registre las piezas en unidades enteras.');
+            if (action === 'CONFIRM' && !isAcceptedToleranceDecision(item.tolerance.decision) && !String(item.observation || '').trim())
+                return reject(422, 'Indique una observación para cada diferencia fuera de tolerancia.');
+        }
+        const snapshot = {
+            version: randomUUID().toUpperCase(), actor: prior?.actor ?? req.userAuth.id,
+            arrived: prior?.arrived ?? new Date(), action, id_storage_received, received_responsible,
+            observations_received, id_merma_product,
+            details: evaluatedDetails.map(({ detail, quantityReceived, observation, confirmed, rule, tolerance }) => ({
+                id_detail: detail.id, quantity_received: quantityReceived, observation, confirmed: action !== 'ARRIVE' && confirmed,
+                ...(action === 'CONFIRM' ? { rule, tolerance } : {}),
+            })),
+        };
+        await sequelize.query(
+            'INSERT INTO transfer_weighing_history(id_transfer,actor,action,snapshot) VALUES ($1,$2,$3,$4)',
+            { bind: [id_transfer, req.userAuth.id, action, JSON.stringify(action === 'DISCARD' ? prior : snapshot)], transaction: t }
+        );
+        transfer_received.weighing = action === 'DISCARD' ? null : snapshot;
+        if (action !== 'CONFIRM') {
+            await transfer_received.save({ transaction: t });
+            await t.commit();
+            return res.json({ ok: true, id_transfer, msg: action === 'DISCARD' ? 'Llegada descartada' : 'Pesaje pendiente' });
+        }
+        const shortages = evaluatedDetails.filter(({ detail, quantityReceived }) => exactCompare(detail.quantity, quantityReceived) > 0);
+        const shortageDetails = shortages.filter(item => !isAcceptedToleranceDecision(item.tolerance.decision));
         let mermaProduct = null;
-        if (shortageDetails.length) {
+        if (shortages.length) {
             if (!Number(id_merma_product)) {
                 await t.rollback();
                 return res.status(422).json({ ok: false, errors: [{ msg: 'Seleccione un producto activo de la categoría MERMAS para registrar el faltante.' }] });
@@ -371,7 +431,7 @@ const receivedTransfer = async (req = request, res = response ) => {
                 where: { id: Number(id_merma_product), status: true },
                 include: [{ association: 'category', required: true, where: transferMermaCategoryWhere() }],
                 transaction: t,
-                lock: t.LOCK?.UPDATE || true,
+                lock: { level: t.LOCK?.UPDATE || true, of: Product },
             });
             if (!mermaProduct) {
                 await t.rollback();
@@ -381,17 +441,10 @@ const receivedTransfer = async (req = request, res = response ) => {
         const receivedAt = new Date();
         transfer_received.status = 'RECEIVED';
         transfer_received.reception_attempt_key = randomUUID();
-        transfer_received.id_user_received = req.userAuth.id;
+        transfer_received.id_user_received = prior.actor;
         transfer_received.id_user_received_weighed = req.userAuth.id;
         transfer_received.received_responsible = String(received_responsible || '').trim();
         transfer_received.received_weighing_responsible = transfer_received.received_responsible;
-        if (new Date(transfer_received.date_send) > receivedAt) {
-            await t.rollback();
-            return res.status(422).json({
-                ok: false,
-                errors: [{ msg: `Fecha de recepción no puede ser menor a la fecha de envío.`}],
-            });
-        }
         transfer_received.id_storage_received = id_storage_received;
         transfer_received.observations_received = observations_received;
         transfer_received.date_received = receivedAt;
@@ -400,28 +453,18 @@ const receivedTransfer = async (req = request, res = response ) => {
             const { detail, quantityReceived: qtyReceived, observation: obs, tolerance } = receiptDetail;
             detail.quantity_received = qtyReceived;
             detail.observation = obs;
-            detail.tolerance_decision = exactCompare(detail.quantity, qtyReceived) === 0
-                ? TOLERANCE_DECISIONS.ACCEPTED
-                : TOLERANCE_DECISIONS.REQUIRES_REVIEW;
+            detail.tolerance_decision = tolerance.decision;
+            detail.receipt_rule = { ...receiptDetail.rule, merma: exactCompare(detail.quantity, qtyReceived) > 0 ? mermaProduct.id : null };
             detail.receipt_difference_percentage = tolerance.differencePercentage;
             detail.accounting_status = ACCOUNTING_STATUSES.ACCOUNTED;
             detail.accounting_applied_at = new Date();
             await detail.save({ transaction: t });
-            const sent = exactAdd(detail.quantity, 0);
-            const difference = exactCompare(qtyReceived, sent) === 0
-                ? '0.0000'
-                : exactCompare(qtyReceived, sent) > 0
-                    ? exactSubtract(qtyReceived, sent)
-                    : exactSubtract(sent, qtyReceived);
-            const noteDetail = {
-                id_detail_transfer: detail.id,
-                id_product: detail.id_product,
-                quantity_sent: sent,
-                quantity_received: qtyReceived,
-                quantity_difference: difference,
-            };
-
-            if (exactCompare(qtyReceived, sent) > 0) {
+            if (isAcceptedToleranceDecision(tolerance.decision)) {
+                await applyAcceptedReceipt({ transfer: transfer_received, detail, quantityReceived: qtyReceived,
+                    mermaProduct, userId: req.userAuth.id, transaction: t });
+                continue;
+            }
+            if (exactCompare(qtyReceived, detail.quantity) > 0) {
                 const { excessMovement, excess } = await applyBlockedExcessReceipt({
                     transfer: transfer_received, detail, quantityReceived: qtyReceived,
                     userId: req.userAuth.id, transaction: t,
@@ -430,13 +473,9 @@ const receivedTransfer = async (req = request, res = response ) => {
                     type: 'EXCEDENTE_PARA_REVISION', date: transfer_received.date_received,
                     observations: obs, transfer: transfer_received, kardexMovement: excessMovement,
                     productId: detail.id_product, userId: req.userAuth.id, storageId: id_storage_received,
-                    details: [{ ...noteDetail, quantity_difference: excess }],
+                    details: [{ id_detail_transfer: detail.id, id_product: detail.id_product,
+                        quantity_sent: detail.quantity, quantity_received: qtyReceived, quantity_difference: excess }],
                 }, t);
-            } else if (exactCompare(qtyReceived, sent) === 0) {
-                await applyPhysicallyReceivedReceipt({
-                    transfer: transfer_received, detail, quantityReceived: qtyReceived,
-                    userId: req.userAuth.id, transaction: t,
-                });
             }
         }
 
@@ -475,7 +514,7 @@ const receivedTransfer = async (req = request, res = response ) => {
             sucursalId: transfer_received.id_sucursal_received,
             storageId: transfer_received.id_storage_received,
         }));
-        if (shortageDetails.length) affectedLocations.push({
+        if (shortages.length) affectedLocations.push({
             productId: mermaProduct.id,
             sucursalId: transfer_received.id_sucursal_received,
             storageId: transfer_received.id_storage_received,
@@ -484,7 +523,9 @@ const receivedTransfer = async (req = request, res = response ) => {
         await t.commit();
         return res.status(201).json({
             ok: true,
-            msg: 'Traslado recepcionado correctamente',
+            msg: evaluatedDetails.some(item => !isAcceptedToleranceDecision(item.tolerance.decision))
+                ? 'Pesaje registrado. Las diferencias fuera de tolerancia pasaron a conciliación.'
+                : 'Recepción completada sin diferencias pendientes.',
             id_transfer:transfer_received.id,
         });
     } catch (error) {

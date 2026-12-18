@@ -59,8 +59,8 @@ const updateCompany = async (req = request, res = response) => {
 const uploadCompanyLogo = async (req, res = response) => {
     try {
         const company = await Company.findByPk(req.params.id);
-        const file = req.file;
-        if (!company || !file || file.mimetype !== 'image/png') return res.status(422).json({ ok: false, errors: [{ msg: 'Seleccione un logo PNG válido.' }] });
+        const file = req.files?.logo;
+        if (!company || !file || Array.isArray(file) || file.mimetype !== 'image/png' || !file.data?.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return res.status(422).json({ ok: false, errors: [{ msg: 'Seleccione un logo PNG válido.' }] });
         const directory = path.join(__dirname, '../../uploads');
         fs.mkdirSync(directory, { recursive: true });
         const filename = 'logo.png';

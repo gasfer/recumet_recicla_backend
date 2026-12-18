@@ -187,6 +187,7 @@ const preserveAndReverseReceipt = async ({ transfer, actorUserId, transaction })
       });
       locations.push({ productId: detail.id_product, sucursalId: transfer.id_sucursal_received, storageId: transfer.id_storage_received });
     }
+    detail.receipt_rule = null;
     detail.quantity_received = null;
     detail.observation = null;
     detail.tolerance_decision = null;

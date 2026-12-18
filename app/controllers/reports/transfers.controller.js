@@ -2,7 +2,7 @@ const { buildTransferDocument } = require('../../helpers/generator-pdf/transfer-
 const { sendReportPdf } = require('../../services/pdf/report-pdf.service');
 const { tabularReport } = require('../../helpers/generator-pdf/tabular-report.adapter');
 const { Op } = require("sequelize");
-const { Transfers, Sucursal } = require('../../database/config');
+const { Transfers, Sucursal, sequelize } = require('../../database/config');
 const path = require('path');
 const fs = require('fs');
 const moment = require('moment');
@@ -261,7 +261,7 @@ const transferVoucherIncludes = [
             { association: 'user', attributes: ['full_names'] },
             { association: 'approvedUser', attributes: ['full_names'] },
         ] },
-        { association: 'details', attributes: ['id', 'id_detail_transfer', 'quantity_difference', 'quantity_resolved'], include: [
+        { association: 'details', attributes: ['id', 'id_detail_transfer', 'reconciliation_status', 'quantity_difference', 'quantity_resolved'], include: [
             { association: 'inventoryHolds', attributes: ['quantity', 'disposition'] },
         ] },
     ] },
@@ -297,7 +297,112 @@ const printTransferReceptionVoucher = async (req = request, res = response) => {
     }
 };
 
+// Una fila por detalle físico. Las notas y sus acciones no multiplican el peso.
+const receptionDifferences = async (req, res) => {
+    const { from, to, product = '', category = '', kind = '', format, origin = '' } = req.query;
+    const branch = Number(req.query.id_sucursal);
+    if (!Number.isSafeInteger(branch) || branch <= 0 || (from && !moment(from, 'YYYY-MM-DD', true).isValid()) ||
+        (to && !moment(to, 'YYYY-MM-DD', true).isValid()) || (from && to && from > to) || !['', 'MERMA', 'EXCEDENTE'].includes(kind) ||
+        (format && !['pdf', 'xlsx'].includes(format)) ||
+        ['id_product','id_category'].some(key => req.query[key] && (!Number.isSafeInteger(Number(req.query[key])) || Number(req.query[key]) < 1))) {
+        return res.status(422).json({ msg: 'Revise la sucursal y el período.' });
+    }
+    try {
+        const rows = await sequelize.query(`
+          WITH weights AS (
+            SELECT to_char(t.date_received AT TIME ZONE 'America/La_Paz','DD/MM/YYYY') AS fecha,
+                t.cod AS traslado, s.name AS origen,
+                coalesce(d.receipt_rule->>'code', p.cod) AS codigo,
+                coalesce(d.receipt_rule->>'name', p.name) AS producto,
+                coalesce(d.receipt_rule->>'categoryName', c.name) AS categoria,
+                coalesce(d.receipt_rule->>'unit', u.siglas) AS unidad,
+                d.quantity AS enviado, d.quantity_received AS recibido,
+                CASE WHEN d.quantity_received < d.quantity THEN 'MERMA' ELSE 'EXCEDENTE' END AS tipo,
+                abs(d.quantity_received - d.quantity) AS cantidad,
+                CASE WHEN d.tolerance_decision IN ('ACEPTADO','ACCEPTED') THEN 'Automática'
+                     WHEN EXISTS (SELECT 1 FROM transfer_review_note_details nd
+                      JOIN transfer_review_notes n ON n.id=nd.id_transfer_review_note
+                      WHERE nd.id_detail_transfer=d.id AND n.management_status <> 'ELIMINADA'
+                      AND nd.reconciliation_status <> 'COMPLETADO') THEN 'En revisión'
+                     ELSE 'Registrada' END AS estado, t.date_received, d.id
+            FROM transfers t JOIN details_transfers d ON d.id_transfer=t.id
+            JOIN products p ON p.id=d.id_product LEFT JOIN categories c ON c.id=p.id_category
+            LEFT JOIN units u ON u.id=p.id_unit JOIN sucursals s ON s.id=t.id_sucursal_send
+            WHERE t.status='RECEIVED' AND t.id_sucursal_received=$1
+              AND ($2::date IS NULL OR t.date_received >= ($2::date::timestamp AT TIME ZONE 'America/La_Paz'))
+              AND ($3::date IS NULL OR t.date_received < (($3::date+1)::timestamp AT TIME ZONE 'America/La_Paz'))
+              AND ($9::integer IS NULL OR p.id=$9) AND ($10::integer IS NULL OR p.id_category=$10)
+              AND d.quantity_received IS NOT NULL AND d.status IS NOT FALSE
+              AND ($7::text='' OR t.id_sucursal_send::text=$7)
+          )
+          SELECT * FROM weights WHERE ($4::text='' OR tipo=$4 OR $8::boolean)
+            AND (cantidad > 0 OR $8::boolean)
+            AND concat_ws(' ',codigo,producto) ILIKE '%' || $5 || '%'
+            AND coalesce(categoria,'') ILIKE '%' || $6 || '%'
+          ORDER BY date_received,id`, { bind: [branch, from || null, to || null, kind, product, category, origin, req.query.summary === 'true', req.query.id_product || null, req.query.id_category || null], type: 'SELECT' });
+        let headers = ['Fecha','Traslado','Origen','Código','Producto','Categoría','UM','Enviado','Recibido','Tipo','Cantidad','Estado'];
+        const totals = new Map();
+        let body = rows.filter(row => Number(row.cantidad) > 0 && (!kind || row.tipo === kind)).map(row => {
+            const key = row.tipo + ' · ' + row.unidad;
+            totals.set(key, decimalAdd(totals.get(key) || 0, row.cantidad));
+            return [row.fecha,row.traslado,row.origen,row.codigo,row.producto,row.categoria,row.unidad,
+                Number(row.enviado),Number(row.recibido),row.tipo,Number(row.cantidad),row.estado];
+        });
+        for (const [key, value] of totals) body.push(['TOTAL','','','','','','','','',key,Number(value),'']);
+        if (req.query.summary === 'true') {
+            const groups = new Map();
+            for (const row of rows) {
+                const month = row.fecha.slice(3);
+                const key = JSON.stringify([month, row.codigo, row.producto, row.categoria, row.unidad]);
+                const group = groups.get(key) || { sent: 0, MERMA: 0, EXCEDENTE: 0 };
+                group.sent = decimalAdd(group.sent, row.enviado);
+                group[row.tipo] = decimalAdd(group[row.tipo], row.cantidad);
+                groups.set(key, group);
+            }
+            headers = ['Mes','Código','Producto','Categoría','UM','Enviado','Tipo','Cantidad','% enviado'];
+            body = [];
+            for (const [key, group] of groups) {
+                for (const type of ['MERMA','EXCEDENTE']) {
+                    if (group[type] && (!kind || type === kind)) {
+                        body.push([...JSON.parse(key), group.sent, type, group[type],
+                            group.sent ? Number((100 * group[type] / group.sent).toFixed(4)) : '—']);
+                    }
+                }
+            }
+        }
+        if (format === 'xlsx') {
+            const book = new ExcelJS.Workbook();
+            const sheet = book.addWorksheet('Diferencias');
+            sheet.addRows([headers, ...body]);
+            const { REPORT_COLORS, solidFill, reportThinBorder } = require('../../constants/report-style.constants');
+            sheet.eachRow((row, index) => row.eachCell(cell => {
+                cell.font = { name: 'Arial', size: 10, bold: index === 1 || row.getCell(1).value === 'TOTAL', color: { argb: REPORT_COLORS.text } };
+                cell.fill = solidFill(index === 1 ? REPORT_COLORS.subheader : row.getCell(1).value === 'TOTAL' ? REPORT_COLORS.total : index % 2 ? REPORT_COLORS.alternateRow : REPORT_COLORS.row);
+                cell.border = reportThinBorder;
+                cell.alignment = { vertical: 'middle', wrapText: true };
+                if (typeof cell.value === 'number') cell.numFmt = '#,##0.0000';
+            }));
+            sheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: Math.max(1, sheet.rowCount), column: headers.length } };
+            sheet.columns.forEach(column => { column.width = 19; });
+            sheet.views = [{ state: 'frozen', ySplit: 1 }];
+            res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+            return res.send(await book.xlsx.writeBuffer());
+        }
+        if (format === 'pdf') {
+            return await sendReportPdf(res, tabularReport({ body: [headers, ...body] }, {
+                title: 'DIFERENCIAS DE RECEPCIÓN', paper: 'A4', orientation: 'landscape',
+                company: await resolveReportCompany(branch), filters: [from + ' — ' + to],
+            }), 'diferencias.pdf');
+        }
+        return res.json({ headers, body });
+    } catch (error) {
+        console.error('Diferencias de recepción', error);
+        return res.status(500).json({ msg: 'No se pudo consultar el período.' });
+    }
+};
+
 module.exports = {
+    receptionDifferences,
     generatePdfReports,
     generateExcelReports,
     printTransferVoucher,

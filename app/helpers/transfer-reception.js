@@ -104,9 +104,10 @@ const buildTransferVoucherSummary = (details, transferStatus, reviewNotes = []) 
         const excess = received ? reconciliation.excess : 0;
         const shortage = received ? reconciliation.shortage : 0;
 
-        const tolerance = evaluateReceiptTolerance(sentQuantity, receivedQuantity);
-        const normal = received ? reconciliation.base : '0.0000';
-        const linkedDetails = reviewNotes.flatMap((note) => note.details || [])
+        const tolerance = detail.tolerance_decision ? { decision: detail.tolerance_decision } : evaluateReceiptTolerance(sentQuantity, receivedQuantity);
+        const accepted = isAcceptedToleranceDecision(tolerance.decision);
+        const normal = received ? (accepted ? receivedQuantity : reconciliation.base) : '0.0000';
+        const linkedDetails = reviewNotes.filter(note => note.management_status !== 'ELIMINADA').flatMap((note) => note.details || [])
           .filter((noteDetail) => Number(noteDetail.id_detail_transfer) === Number(detail.id));
         const unresolved = linkedDetails.reduce((sum, noteDetail) => {
           const activeHolds = (noteDetail.inventoryHolds || [])
@@ -118,16 +119,17 @@ const buildTransferVoucherSummary = (details, transferStatus, reviewNotes = []) 
           return exactAdd(sum, exactCompare(notePending, 0) > 0 ? notePending : 0);
         }, '0.0000');
         const differenceAmount = exactAdd(excess || 0, shortage || 0);
+        const resolved = linkedDetails.length > 0 && linkedDetails.every(row => row.reconciliation_status === 'COMPLETADO');
         const blocked = received
           ? exactCompare(unresolved, 0) > 0
             ? unresolved
-            : isAcceptedToleranceDecision(tolerance.decision) ? '0.0000' : differenceAmount
+            : accepted || resolved ? '0.0000' : differenceAmount
           : '0.0000';
         const status = !received ? 'PENDIENTE'
           : exactCompare(blocked, 0) > 0 ? 'EN REVISIÓN'
-            : isAcceptedToleranceDecision(tolerance.decision) ? 'ACEPTADO' : 'CONCILIADO';
+            : accepted ? 'ACEPTADO' : 'LIBERADO';
         const difference = received ? exactSubtract(receivedQuantity, sentQuantity) : '-';
-        const accountedQuantity = normal;
+        const accountedQuantity = status === 'LIBERADO' ? receivedQuantity : normal;
 
         totals.sent = exactAdd(totals.sent, reconciliation.sent);
         totals.received = exactAdd(totals.received, reconciliation.received);

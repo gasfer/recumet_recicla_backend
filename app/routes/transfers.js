@@ -8,7 +8,15 @@ const { PRODUCT_ACCESS_CONTEXTS } = require('../constants/product-category-acces
 const { authorizeProductCategoryAccess, detailProductIds } = require('../middlewares/authorize-product-category-access');
 const { authorizeTransferCancellation } = require('../middlewares/authorize-transfer-cancellation');
 
+const { authorizeModulePermission } = require('../middlewares/authorize-module-permission');
+const { restrictReportBranches } = require('../middlewares/authorize-report-branch-scope');
+const { receptionDifferences } = require('../controllers/reports/transfers.controller');
+const { toleranceSettings } = require('../services/transfer-reception-tolerance.service');
 const router = Router();
+
+router.get('/differences', validarJWT, authorizeModulePermission('REPORTE MERMAS RECEPCION', 'reports'),
+    restrictReportBranches, receptionDifferences);
+router.route('/tolerances').all(validarJWT).get(toleranceSettings).put(toleranceSettings);
 
 
 /**
@@ -82,6 +90,7 @@ router.post('/', [
 router.put('/received', [
     validarJWT,
     toUpperCaseConvert,
+    authorizeModulePermission('RECEPCIONES', 'create'),
     getValidateReceived
 ], receivedTransfer);
 

@@ -6,11 +6,11 @@ const { generatePdfReportsTotalStock, generateExcelReportsTotalStock, generateEx
 const { authorizeStockReconciliation } = require('../middlewares/authorize-stock-reconciliation');
 const { authorizeModulePermission } = require('../middlewares/authorize-module-permission');
 const { restrictReportBranches } = require('../middlewares/authorize-report-branch-scope');
-const { authorizeAdmin } = require('../middlewares/authorize-admin');
-const { createManualKardexMovement } = require('../controllers/manual-kardex-movement.controller');
+const { createManualKardexMovement, getManualMovementBalance } = require('../controllers/manual-kardex-movement.controller');
 
 const router = Router();
-router.post('/manual-movement', [validarJWT, authorizeAdmin], createManualKardexMovement);
+router.get('/manual-movement/balance', [validarJWT, authorizeModulePermission('MANUAL_KARDEX', 'create')], getManualMovementBalance);
+router.post('/manual-movement', [validarJWT, authorizeModulePermission('MANUAL_KARDEX', 'create')], createManualKardexMovement);
 const { getStockProviderOptions } = require('../controllers/stock-provider-options.controller');
 router.get('/total-stock-recumet/providers', [validarJWT], getStockProviderOptions);
 const { exportPurchasesByBranch } = require('../controllers/reports/purchases-by-branch.controller');

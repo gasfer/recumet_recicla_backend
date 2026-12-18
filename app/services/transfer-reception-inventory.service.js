@@ -37,23 +37,17 @@ const createMovement = async ({ type, date, details, quantity, cost, productId, 
   return result.movement;
 };
 
-const applyAcceptedReceipt = async ({ transfer, detail, quantityReceived, mermaProduct, userId, transaction }) => {
-  const location = { sucursalId: transfer.id_sucursal_received, storageId: transfer.id_storage_received };
-  const sent = detail.quantity;
-  const baseReceived = exactCompare(sent, quantityReceived) <= 0 ? sent : quantityReceived;
-  if (exactCompare(baseReceived, 0) > 0) await incrementStock({ productId: detail.id_product, ...location, quantity: baseReceived, transaction,
-    valuation: { sourceId: receptionSourceId(transfer), sourceDetailId: detail.id, effectType: 'BASE_RECEIPT', id_user: userId, unitCost: detail.cost, movementDate: transfer.date_received },
-  });
-  const movements = [];
-  if (exactCompare(quantityReceived, sent) > 0) {
-    movements.push(await createMovement({ type: 'INPUT', date: transfer.date_received, details: `EXCEDENTE TRASPASO #${transfer.cod}`, quantity: exactSubtract(quantityReceived, sent), cost: detail.cost, productId: detail.id_product, userId, ...location, registryNumber: transfer.registry_number, sourceId: receptionSourceId(transfer), sourceDetailId: detail.id, effectType: 'SURPLUS', transaction }));
+// Los efectos físicos son idénticos con o sin revisión. Solo el controlador crea notas.
+const applyAcceptedReceipt = async (args) => {
+  const { detail, quantityReceived } = args;
+  const direction = exactCompare(quantityReceived, detail.quantity);
+  if (direction > 0) return [(await applyBlockedExcessReceipt(args)).excessMovement];
+  if (direction < 0) {
+    const result = await applyBlockedShortageReceipt({ ...args, shortageDetails: [{ detail, quantityReceived }] });
+    return [result.shortageMovement];
   }
-  if (exactCompare(quantityReceived, sent) < 0) {
-    if (!mermaProduct) throw Object.assign(new Error('Debe seleccionar un producto activo de la categoría de diferencias.'), { statusCode: 422 });
-    const shortage = exactSubtract(sent, quantityReceived);
-    movements.push(await createMovement({ type: 'INPUT', date: transfer.date_received, details: `MERMA TRASPASO #${transfer.cod}`, quantity: shortage, cost: null, productId: mermaProduct.id, userId, ...location, registryNumber: transfer.registry_number, sourceId: receptionSourceId(transfer), sourceDetailId: detail.id, effectType: 'SHORTAGE', transaction }));
-  }
-  return movements;
+  await applyPhysicallyReceivedReceipt(args);
+  return [];
 };
 
 const applyPhysicallyReceivedReceipt = async ({ transfer, detail, quantityReceived, userId, transaction }) => {
@@ -82,11 +76,7 @@ const applyBlockedShortageReceipt = async ({ transfer, shortageDetails, mermaPro
   const location = { sucursalId: transfer.id_sucursal_received, storageId: transfer.id_storage_received };
 
   for (const { detail, quantityReceived } of shortageDetails) {
-    if (exactCompare(quantityReceived, 0) > 0) {
-      await incrementStock({ productId: detail.id_product, ...location, quantity: quantityReceived, transaction,
-        valuation: { sourceId: receptionSourceId(transfer), sourceDetailId: detail.id, effectType: 'BASE_RECEIPT', id_user: userId, unitCost: detail.cost, movementDate: transfer.date_received },
-      });
-    }
+    await applyPhysicallyReceivedReceipt({ transfer, detail, quantityReceived, userId, transaction });
   }
 
   const totalShortage = shortageDetails.reduce((sum, { detail, quantityReceived }) => (
@@ -117,9 +107,7 @@ const applyBlockedExcessReceipt = async ({ transfer, detail, quantityReceived, u
   const sent = detail.quantity;
   const excess = exactSubtract(quantityReceived, sent);
 
-  if (exactCompare(sent, 0) > 0) await incrementStock({ productId: detail.id_product, ...location, quantity: sent, transaction,
-    valuation: { sourceId: receptionSourceId(transfer), sourceDetailId: detail.id, effectType: 'BASE_RECEIPT', id_user: userId, unitCost: detail.cost, movementDate: transfer.date_received },
-  });
+  await applyPhysicallyReceivedReceipt({ transfer, detail, quantityReceived: sent, userId, transaction });
 
   let excessMovement = null;
   if (exactCompare(excess, 0) > 0) {

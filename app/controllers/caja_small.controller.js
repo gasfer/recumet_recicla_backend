@@ -599,6 +599,8 @@ const getCajaExpenses = async (req = request, res = response) => {
         const branchId = req.query.id_sucursal ? Number.parseInt(req.query.id_sucursal, 10) : null;
         const categoryId = req.query.id_categoria ? Number.parseInt(req.query.id_categoria, 10) : null;
         const accountId = req.query.id_cuenta ? Number.parseInt(req.query.id_cuenta, 10) : null;
+        const sessionState = String(req.query.session_state || '').trim().toUpperCase();
+        if (sessionState && !['OPEN', 'CLOSED'].includes(sessionState)) return apiError(res, 422, 'El estado de caja no es válido.');
         const status = String(req.query.status || '').trim().toUpperCase();
         const search = String(req.query.search || '').trim();
 
@@ -629,7 +631,7 @@ const getCajaExpenses = async (req = request, res = response) => {
             createdAt[Op.lte] = to;
         }
         if (createdAt[Op.gte] && createdAt[Op.lte] && createdAt[Op.gte] > createdAt[Op.lte]) return apiError(res, 422, 'El rango de fechas no es válido.');
-        if (Object.keys(createdAt).length) where.expense_date = createdAt;
+        if (Reflect.ownKeys(createdAt).length) where.expense_date = createdAt;
         if (search) where[Op.or] = [
             { description: { [Op.iLike]: `%${search}%` } },
             { concept: { [Op.iLike]: `%${search}%` } },
@@ -653,7 +655,7 @@ const getCajaExpenses = async (req = request, res = response) => {
         const result = await CjExpense.findAndCountAll({
             where,
             include: [
-                { association: 'session', required: true, where: { cashbox_type: cashboxType, ...branchWhere, ...(['ADMINISTRADOR', 'DESARROLLADOR'].includes(userRole) ? {} : { id_user: req.userAuth.id }) }, attributes: ['id', 'id_user', 'id_sucursal', 'cashbox_type', 'date_apertura', 'date_cierre', 'session_state'], include: [{ association: 'sucursal', attributes: ['id', 'name'] }] },
+                { association: 'session', required: true, where: { cashbox_type: cashboxType, ...(sessionState ? { session_state: sessionState } : {}), ...branchWhere, ...(['ADMINISTRADOR', 'DESARROLLADOR'].includes(userRole) ? {} : { id_user: req.userAuth.id }) }, attributes: ['id', 'id_user', 'id_sucursal', 'cashbox_type', 'date_apertura', 'date_cierre', 'session_state'], include: [{ association: 'sucursal', attributes: ['id', 'name'] }] },
                 { association: 'account', required: true, attributes: ['id', 'code', 'name', 'type', 'currency'] },
                 { association: 'category', required: true, attributes: ['id', 'name'] },
                 { association: 'user', required: true, attributes: ['id', 'full_names'] },

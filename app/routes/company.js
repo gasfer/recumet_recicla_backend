@@ -5,7 +5,13 @@ const { updateCompany, getCompanyPaginate, uploadCompanyLogo } = require('../con
 const { filesExist, filesValidateSize } = require('../middlewares/validators/validar-files');
 const { authorizeModulePermission } = require('../middlewares/authorize-module-permission');
 
+const expressfileUpload = require('express-fileupload');
+const { getReportLogoPath } = require('../helpers/report-logo');
 const router = Router();
+router.get('/logo', (req, res) => {
+    res.set('Cache-Control', 'no-cache');
+    res.sendFile(getReportLogoPath());
+});
 
 /**
  * @swagger
@@ -49,7 +55,7 @@ router.put('/:id', [
     authorizeModulePermission('EMPRESA', 'update'),
     toUpperCaseConvert,
 ], updateCompany);
-router.put('/:id/logo', [validarJWT, authorizeModulePermission('EMPRESA', 'update'), filesExist, filesValidateSize], uploadCompanyLogo);
+router.put('/:id/logo', [validarJWT, authorizeModulePermission('EMPRESA', 'update'), expressfileUpload({ limits: { fileSize: 8033987 }, abortOnLimit: true }), filesExist, filesValidateSize], uploadCompanyLogo);
 
 
 module.exports = router;

@@ -29,6 +29,7 @@ module.exports = (sequelize, DataTypes) => {
       type: DataTypes.STRING,
       defaultValue: 'CONTABILIZADO',
     },
+    receipt_rule: DataTypes.JSONB,
     tolerance_decision: {
       type: DataTypes.STRING,
       allowNull: true,
