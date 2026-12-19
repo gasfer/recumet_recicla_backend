@@ -9,7 +9,10 @@ module.exports = {
       const [rows] = await queryInterface.sequelize.query(
         "SELECT pg_get_viewdef('view_kardex_detalle'::regclass, true) AS definition", { transaction });
       const definition = useExplicitReconciliationMovements(rows[0].definition);
-      await queryInterface.sequelize.query(explicitKardexFunctionSql(), { transaction });
+      await queryInterface.sequelize.query(
+        explicitKardexFunctionSql().replace('CREATE FUNCTION', 'CREATE OR REPLACE FUNCTION'),
+        { transaction },
+      );
       await queryInterface.sequelize.query(`CREATE OR REPLACE VIEW view_kardex_detalle AS ${definition}`, { transaction });
     });
   },
